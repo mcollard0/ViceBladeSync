@@ -765,6 +765,11 @@ public sealed class SyncGroupManager
 
     private static long EstimateSnapshotPositionTicks(SessionSnapshot snapshot, DateTimeOffset nowUtc)
     {
+        if (!snapshot.NowPlayingItemId.HasValue)
+        {
+            return 0L;
+        }
+
         var baseTicks = Math.Max(0L, snapshot.PositionTicks ?? 0L);
         if (snapshot.IsPaused)
         {

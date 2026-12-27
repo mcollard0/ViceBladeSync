@@ -15,7 +15,12 @@ namespace Jellyfin.Plugin.ViceBladeSync.Sync;
 public sealed class SyncDecisionEngine
 {
     /// <summary>
-    /// Hardware decoder keyframe (I-frame) snap tolerance (3.5 seconds).
+    /// Tight initial barrier alignment tolerance before the first seek attempt (1.0 second).
+    /// </summary>
+    public static readonly long InitialBarrierAlignmentToleranceTicks = TimeSpan.FromSeconds(1.0).Ticks;
+
+    /// <summary>
+    /// Hardware decoder keyframe (I-frame) snap tolerance after a seek is issued (3.5 seconds).
     /// </summary>
     public static readonly long KeyframeSnapToleranceTicks = TimeSpan.FromSeconds(3.5).Ticks;
 
@@ -53,10 +58,16 @@ public sealed class SyncDecisionEngine
             actor.LastReportUtc = nowUtc;
             actor.IsPaused = report.IsPaused;
 
-            if (!report.IsPaused && ShouldSendBarrierCommand(actor, nowUtc))
+            if (report.IsPaused && string.Equals(actor.SessionId, group.LeaderSessionId, StringComparison.Ordinal))
+            {
+                // Lock BarrierTargetTicks to the leader's exact paused frame rather than the coarse pre-pause estimate!
+                group.BarrierTargetTicks = Math.Max(0L, reportedPos);
+                group.SetAnchor(group.BarrierTargetTicks, isPaused: true, nowUtc);
+            }
+            else if (!report.IsPaused && ShouldSendBarrierCommand(actor, nowUtc))
             {
                 actor.LastBarrierCommandUtc = nowUtc;
-                actor.Suppression = CreateSuppression(expectedPaused: true, targetTicks: group.BarrierTargetTicks, config, nowUtc);
+                actor.Suppression = CreateSuppression(expectedPaused: true, targetTicks: null, config, nowUtc);
                 actions.Add(new SyncAction(SyncActionKind.Pause, actor.SessionId));
             }
 
@@ -154,7 +165,7 @@ public sealed class SyncDecisionEngine
             p.BarrierSeekAttempts = 0;
             p.LastBarrierCommandUtc = null;
 
-            var aligned = Math.Abs(p.LastReportedPositionTicks - group.BarrierTargetTicks) <= KeyframeSnapToleranceTicks;
+            var aligned = Math.Abs(p.LastReportedPositionTicks - group.BarrierTargetTicks) <= InitialBarrierAlignmentToleranceTicks;
             if (p.IsPaused && aligned)
             {
                 p.BarrierReady = true;
@@ -193,8 +204,8 @@ public sealed class SyncDecisionEngine
 
         var posDiff = Math.Abs(reportedPos - group.BarrierTargetTicks);
         var tolerance = actor.BarrierSeekAttempts > 0
-            ? TimeSpan.FromSeconds(5.0).Ticks
-            : KeyframeSnapToleranceTicks;
+            ? KeyframeSnapToleranceTicks
+            : InitialBarrierAlignmentToleranceTicks;
 
         if (report.IsPaused && posDiff <= tolerance)
         {
@@ -219,7 +230,10 @@ public sealed class SyncDecisionEngine
     {
         participant.LastBarrierCommandUtc = nowUtc;
         var posDiff = Math.Abs(currentPositionTicks - group.BarrierTargetTicks);
-        var needSeek = posDiff > KeyframeSnapToleranceTicks
+        var requiredTolerance = participant.BarrierSeekAttempts > 0
+            ? KeyframeSnapToleranceTicks
+            : InitialBarrierAlignmentToleranceTicks;
+        var needSeek = posDiff > requiredTolerance
             && (participant.BarrierSeekAttempts == 0 || posDiff > TimeSpan.FromSeconds(5.0).Ticks);
 
         if (needSeek)
@@ -299,7 +313,7 @@ public sealed class SyncDecisionEngine
             p.LastReportUtc = nowUtc;
             p.Suppression = CreateSuppression(
                 expectedPaused: false,
-                targetTicks: group.BarrierTargetTicks,
+                targetTicks: needsFinalSeek ? group.BarrierTargetTicks : null,
                 config,
                 nowUtc);
 
@@ -336,8 +350,12 @@ public sealed class SyncDecisionEngine
         // 1. Evaluate Command Suppression Window (absorbs stale pre-command packets & I-frame snaps)
         if (actor.Suppression is { } sup)
         {
-            if (nowUtc >= sup.ExpiresAtUtc)
+            var largeBrandNewJump = Math.Abs(reportedTicks - prevTicks) > TimeSpan.FromSeconds(6.0).Ticks
+                && (!sup.TargetPositionTicks.HasValue || Math.Abs(reportedTicks - sup.TargetPositionTicks.Value) > TimeSpan.FromSeconds(6.0).Ticks);
+
+            if (nowUtc >= sup.ExpiresAtUtc || largeBrandNewJump)
             {
+                // Either suppression expired OR the user explicitly scrubbed far away from both previous and target positions!
                 actor.Suppression = null;
             }
             else if (!sup.ExpectedIsPaused.HasValue && report.IsPaused != group.GroupIsPaused)
@@ -404,9 +422,9 @@ public sealed class SyncDecisionEngine
 
                         actions.Add(new SyncAction(SyncActionKind.Pause, peer.SessionId, DelayMs: alignOnPause ? 120 : 0));
                         peer.IsPaused = true;
-                        peer.LastReportedPositionTicks = reportedTicks;
+                        peer.LastReportedPositionTicks = alignOnPause ? reportedTicks : peerEst;
                         peer.LastReportUtc = nowUtc;
-                        peer.Suppression = CreateSuppression(expectedPaused: true, targetTicks: reportedTicks, config, nowUtc);
+                        peer.Suppression = CreateSuppression(expectedPaused: true, targetTicks: alignOnPause ? reportedTicks : null, config, nowUtc);
                     }
                     else
                     {
@@ -418,9 +436,9 @@ public sealed class SyncDecisionEngine
 
                         actions.Add(new SyncAction(SyncActionKind.Unpause, peer.SessionId, DelayMs: alignOnResume ? 150 : 0));
                         peer.IsPaused = false;
-                        peer.LastReportedPositionTicks = reportedTicks;
+                        peer.LastReportedPositionTicks = alignOnResume ? reportedTicks : peerEst;
                         peer.LastReportUtc = nowUtc;
-                        peer.Suppression = CreateSuppression(expectedPaused: false, targetTicks: reportedTicks, config, nowUtc);
+                        peer.Suppression = CreateSuppression(expectedPaused: false, targetTicks: alignOnResume ? reportedTicks : null, config, nowUtc);
                     }
 
                     if (config.EnableToastNotifications && config.NotifyOnTransportEvents)
@@ -460,8 +478,8 @@ public sealed class SyncDecisionEngine
         var posDeltaTicks = reportedTicks - prevTicks;
 
         var isBackwardJump = posDeltaTicks < -ManualBackwardSeekThresholdTicks;
-        var isForwardJump = (!prevPaused && !report.IsPaused && posDeltaTicks > (wallDeltaTicks + ManualForwardSeekExtraThresholdTicks))
-            || (prevPaused && report.IsPaused && Math.Abs(posDeltaTicks) > ManualForwardSeekExtraThresholdTicks);
+        var isForwardJump = (prevPaused && report.IsPaused && Math.Abs(posDeltaTicks) > ManualForwardSeekExtraThresholdTicks)
+            || posDeltaTicks > (wallDeltaTicks + ManualForwardSeekExtraThresholdTicks);
 
         if ((isBackwardJump || isForwardJump) && canControl)
         {

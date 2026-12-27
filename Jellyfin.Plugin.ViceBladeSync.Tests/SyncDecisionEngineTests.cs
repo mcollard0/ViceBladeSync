@@ -282,4 +282,24 @@ public class SyncDecisionEngineTests
         Assert.Equal("sess-web", seek2.TargetSessionId);
         Assert.Equal(Sec(125), seek2.PositionTicks);
     }
+
+    [Fact]
+    public void LargeManualSeek_ImmediatelyAfterUnpauseSuppression_BreaksSuppressionAndMirrors()
+    {
+        var engine = new SyncDecisionEngine();
+        var config = new PluginConfiguration { AnyoneCanControlPlayback = true };
+        var t0 = new DateTimeOffset(2026, 12, 27, 17, 0, 0, TimeSpan.Zero);
+        var (group, p1, p2) = CreateTwoMemberGroup(t0, Sec(20), isPaused: true);
+
+        // p1 unpauses at 20s -> puts p2 into a 5s suppression window
+        var unpauseActions = new List<SyncAction>();
+        engine.EvaluatePlaybackReport(group, p1, Snap(p1, Sec(20), isPaused: false, t0.AddSeconds(1)), config, t0.AddSeconds(1), unpauseActions);
+        Assert.Contains(unpauseActions, a => a.Kind == SyncActionKind.Unpause && a.TargetSessionId == "sess-web");
+
+        // Just 1.5s later (still inside p2's 5s window!), p2 scrubs forward to 180s
+        var seekActions = new List<SyncAction>();
+        engine.EvaluatePlaybackReport(group, p2, Snap(p2, Sec(180), isPaused: false, t0.AddSeconds(2.5)), config, t0.AddSeconds(2.5), seekActions);
+        Assert.Contains(seekActions, a => a.Kind == SyncActionKind.Seek && a.TargetSessionId == "sess-tv" && a.PositionTicks == Sec(180));
+        Assert.Equal(Sec(180), group.AnchorPositionTicks);
+    }
 }
