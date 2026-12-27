@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>ViceBladeSync</title>
+</head>
+<body>
+<div id="ViceBladeSyncConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+    <div data-role="content">
+        <div class="content-primary">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1em;margin-bottom:1.5em;">
+                <div>
+                    <h2 style="margin:0;">ViceBladeSync</h2>
+                    <p style="margin:0.35em 0 0;opacity:0.8;">Server-side playback synchronization across Android TV, Web, Desktop, Android Mobile, and iOS.</p>
+                </div>
+                <a is="emby-linkbutton" class="raised button-submit emby-button" href="/ViceBladeSync/QuickSync" target="_blank" rel="noopener" style="text-decoration:none;padding:0.7em 1.2em;">
+                    <span>Open Household Quick-Sync Portal</span>
+                </a>
+            </div>
+
+            <div id="vbsLiveStatusBox" style="background:rgba(0,200,255,0.07);border:1px solid rgba(0,200,255,0.25);border-radius:8px;padding:1em 1.25em;margin-bottom:1.75em;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5em;">
+                    <strong>Live Sync Status</strong>
+                    <button is="emby-button" type="button" id="vbsRefreshStatusBtn" class="raised emby-button" style="padding:0.3em 0.8em;font-size:0.85em;">Refresh</button>
+                </div>
+                <div id="vbsLiveStatusContent" style="font-size:0.92em;opacity:0.9;">Loading active sync sessions...</div>
+            </div>
+
+            <form id="ViceBladeSyncConfigForm">
+                <h3 class="checkboxListLabel">Core Sync &amp; Opt-In Rules</h3>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="EnableSync" type="checkbox" is="emby-checkbox" />
+                        <span>Enable ViceBladeSync Orchestrator</span>
+                    </label>
+                    <div class="fieldDescription">Master toggle for server-side session synchronization.</div>
+                </div>
+
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="EnableAutoSyncWithinOneMinute" type="checkbox" is="emby-checkbox" />
+                        <span>Auto-enable syncing when same media is played within 1 minute of each other</span>
+                    </label>
+                    <div class="fieldDescription">Users automatically opt into a synchronized watch group simply by playing the same video around the same playback position.</div>
+                </div>
+
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="AutoSyncMaxPositionDeltaSeconds" min="5" max="600" step="1" label="Auto-Sync Maximum Position Difference (seconds)" />
+                    <div class="fieldDescription">Maximum playback timestamp gap (default 60s) within which concurrent sessions on the same video automatically link.</div>
+                </div>
+
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="AnyoneCanControlPlayback" type="checkbox" is="emby-checkbox" />
+                        <span>Anyone in the group can Pause, Play, and Seek</span>
+                    </label>
+                    <div class="fieldDescription">Mirrors explicit pause, resume, and manual seek jumps from any participant while filtering out network buffer stalls.</div>
+                </div>
+
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="AllowSameUserMultiDeviceSync" type="checkbox" is="emby-checkbox" />
+                        <span>Allow same-user multi-device sync</span>
+                    </label>
+                    <div class="fieldDescription">Permits two devices logged into the same Jellyfin user account (e.g., Living Room TV + Mobile/Browser) to sync together.</div>
+                </div>
+
+                <h3 class="checkboxListLabel" style="margin-top:1.5em;">Cinema Pre-Roll &amp; On-Screen Messaging</h3>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="EnablePreRollBumper" type="checkbox" is="emby-checkbox" />
+                        <span>Play one-time 1080p ViceBladeSync cinema pre-roll bumper</span>
+                    </label>
+                    <div class="fieldDescription">Plays a 4-second Direct-Playable bumper explaining ViceBladeSync is active (non-disruptive to already-playing viewers).</div>
+                </div>
+
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="PreRollCooldownHours" min="1" max="720" step="1" label="Pre-Roll Repeat Cooldown Per Video (hours)" />
+                    <div class="fieldDescription">Prevents re-showing the pre-roll bumper when stopping and resuming the same movie within this window (default 12h).</div>
+                </div>
+
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="EnableToastNotifications" type="checkbox" is="emby-checkbox" />
+                        <span>Show on-screen toast notifications on join, alignment, and dropout</span>
+                    </label>
+                    <div class="fieldDescription">Uses WebSocket DisplayMessage toasts over Direct Play without forcing transcoding or subtitle rebuilds.</div>
+                </div>
+
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="DoublePulseAndroidTvToasts" type="checkbox" is="emby-checkbox" />
+                        <span>Double-pulse dropout notifications on Android TV</span>
+                    </label>
+                    <div class="fieldDescription">Sends a second reminder toast 3.5s later on Android TV clients where native OS toast durations are brief.</div>
+                </div>
+
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="NotifyOnTransportEvents" type="checkbox" is="emby-checkbox" />
+                        <span>Also show toast notifications on remote Pause / Resume / Seek</span>
+                    </label>
+                    <div class="fieldDescription">Off by default to keep the screen clean during normal playback.</div>
+                </div>
+
+                <h3 class="checkboxListLabel" style="margin-top:1.5em;">Anti-Jitter &amp; Smoothness Thresholds</h3>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="DriftThresholdSeconds" min="1.5" max="30" step="0.5" label="Corrective Drift Threshold (seconds)" />
+                    <div class="fieldDescription">Only trigger an automatic corrective seek when interpolated drift exceeds this threshold (recommended 3.0–5.0s).</div>
+                </div>
+
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="CorrectiveSeekCooldownSeconds" min="5" max="120" step="1" label="Per-Session Corrective Seek Cooldown (seconds)" />
+                    <div class="fieldDescription">Minimum wait after a corrective seek so ExoPlayer/AVPlayer I-frame snapping never triggers re-buffering loops (default 15s).</div>
+                </div>
+
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="BarrierTimeoutSeconds" min="4" max="60" step="1" label="Barrier Start Readiness Timeout (seconds)" />
+                    <div class="fieldDescription">Maximum seconds to hold paused startup barrier while transcoding/buffering clients ready up (default 12s).</div>
+                </div>
+
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="CommandSuppressionSeconds" min="2" max="20" step="0.5" label="Echo Feedback Suppression Window (seconds)" />
+                    <div class="fieldDescription">Duration to suppress stale in-flight playback reports after a plugin-issued command (default 5.0s).</div>
+                </div>
+
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="AutoSyncSnoozeMinutes" min="1" max="720" step="1" label="Break-Sync Snooze Duration (minutes)" />
+                    <div class="fieldDescription">How long Auto-Sync stays paused for a session after clicking "Break Sync / Watch Alone" (default 30m).</div>
+                </div>
+
+                <h3 class="checkboxListLabel" style="margin-top:1.5em;">Optional Default Opt-In Users</h3>
+                <div id="DefaultOptInUsersList" class="paperList checkboxList" style="padding:0.75em 1em;margin-bottom:1.5em;"></div>
+
+                <div>
+                    <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                        <span>Save Settings</span>
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script type="text/javascript">
+        (function () {
+            var pluginId = "b8c4e36f-7f9a-4d3e-9a2d-61b8d2f40e91";
+            var page = document.querySelector('#ViceBladeSyncConfigPage');
+            var statusTimer = null;
+
+            function formatTime(ticks) {
+                if (!ticks || ticks < 0) return "0:00";
+                var totalSec = Math.floor(ticks / 10000000);
+                var h = Math.floor(totalSec / 3600);
+                var m = Math.floor((totalSec % 3600) / 60);
+                var s = totalSec % 60;
+                var pad = function (n) { return n < 10 ? "0" + n : "" + n; };
+                return h > 0 ? (h + ":" + pad(m) + ":" + pad(s)) : (m + ":" + pad(s));
+            }
+
+            function escapeHtml(str) {
+                var div = document.createElement('div');
+                div.textContent = str || '';
+                return div.innerHTML;
+            }
+
+            function loadStatus() {
+                var url = ApiClient.getUrl('ViceBladeSync/Status');
+                ApiClient.getJSON(url).then(function (data) {
+                    var box = page.querySelector('#vbsLiveStatusContent');
+                    if (!data) return;
+                    var groups = data.activeGroups || [];
+                    var sessions = data.controllableSessions || [];
+                    var html = '<div><strong>Controllable Sessions Online:</strong> ' + sessions.length + ' &nbsp;|&nbsp; <strong>Active Sync Groups:</strong> ' + groups.length + '</div>';
+                    if (groups.length > 0) {
+                        for (var i = 0; i < groups.length; i++) {
+                            var g = groups[i];
+                            var members = (g.participants || []).map(function (p) {
+                                return escapeHtml(p.userName + ' @ ' + p.deviceName + ' (' + p.client + ')');
+                            }).join(', ');
+                            html += '<div style="margin-top:0.6em;padding:0.55em 0.8em;background:rgba(255,255,255,0.05);border-radius:6px;">'
+                                + '<strong>' + escapeHtml(g.itemName || g.itemId) + '</strong> '
+                                + '[' + escapeHtml(g.phase) + ' • ' + (g.isPaused ? 'Paused' : 'Playing') + ' @ ' + formatTime(g.estimatedPositionTicks) + ']'
+                                + '<div style="font-size:0.88em;opacity:0.85;margin-top:0.2em;">Members: ' + members + '</div>'
+                                + '</div>';
+                        }
+                    }
+                    box.innerHTML = html;
+                }).catch(function () {
+                    page.querySelector('#vbsLiveStatusContent').textContent = 'Status endpoint ready once saved/active.';
+                });
+            }
+
+            function loadConfig() {
+                Dashboard.showLoadingMsg();
+                Promise.all([
+                    ApiClient.getPluginConfiguration(pluginId),
+                    ApiClient.getUsers()
+                ]).then(function (results) {
+                    var config = results[0];
+                    var users = results[1] || [];
+
+                    page.querySelector('#EnableSync').checked = !!config.EnableSync;
+                    page.querySelector('#EnableAutoSyncWithinOneMinute').checked = !!config.EnableAutoSyncWithinOneMinute;
+                    page.querySelector('#AutoSyncMaxPositionDeltaSeconds').value = config.AutoSyncMaxPositionDeltaSeconds || 60;
+                    page.querySelector('#AnyoneCanControlPlayback').checked = !!config.AnyoneCanControlPlayback;
+                    page.querySelector('#AllowSameUserMultiDeviceSync').checked = !!config.AllowSameUserMultiDeviceSync;
+                    page.querySelector('#EnablePreRollBumper').checked = !!config.EnablePreRollBumper;
+                    page.querySelector('#PreRollCooldownHours').value = config.PreRollCooldownHours || 12;
+                    page.querySelector('#EnableToastNotifications').checked = !!config.EnableToastNotifications;
+                    page.querySelector('#DoublePulseAndroidTvToasts').checked = !!config.DoublePulseAndroidTvToasts;
+                    page.querySelector('#NotifyOnTransportEvents').checked = !!config.NotifyOnTransportEvents;
+                    page.querySelector('#DriftThresholdSeconds').value = config.DriftThresholdSeconds || 4.0;
+                    page.querySelector('#CorrectiveSeekCooldownSeconds').value = config.CorrectiveSeekCooldownSeconds || 15;
+                    page.querySelector('#BarrierTimeoutSeconds').value = config.BarrierTimeoutSeconds || 12;
+                    page.querySelector('#CommandSuppressionSeconds').value = config.CommandSuppressionSeconds || 5.0;
+                    page.querySelector('#AutoSyncSnoozeMinutes').value = config.AutoSyncSnoozeMinutes || 30;
+
+                    var opted = new Set(config.DefaultOptInUserIds || []);
+                    var listEl = page.querySelector('#DefaultOptInUsersList');
+                    listEl.innerHTML = users.map(function (u) {
+                        var checked = opted.has(u.Id) ? 'checked' : '';
+                        return '<label class="emby-checkbox-label" style="display:block;margin:0.4em 0;">'
+                            + '<input type="checkbox" is="emby-checkbox" class="vbsOptInUser" data-userid="' + escapeHtml(u.Id) + '" ' + checked + ' />'
+                            + '<span>' + escapeHtml(u.Name) + '</span>'
+                            + '</label>';
+                    }).join('');
+
+                    Dashboard.hideLoadingMsg();
+                    loadStatus();
+                }).catch(function () {
+                    Dashboard.hideLoadingMsg();
+                });
+            }
+
+            page.addEventListener('pageshow', function () {
+                loadConfig();
+                if (statusTimer) clearInterval(statusTimer);
+                statusTimer = setInterval(loadStatus, 3000);
+            });
+            page.addEventListener('pagehide', function () {
+                if (statusTimer) {
+                    clearInterval(statusTimer);
+                    statusTimer = null;
+                }
+            });
+
+            page.querySelector('#vbsRefreshStatusBtn').addEventListener('click', loadStatus);
+
+            page.querySelector('#ViceBladeSyncConfigForm').addEventListener('submit', function (e) {
+                e.preventDefault();
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                    config.EnableSync = page.querySelector('#EnableSync').checked;
+                    config.EnableAutoSyncWithinOneMinute = page.querySelector('#EnableAutoSyncWithinOneMinute').checked;
+                    config.AutoSyncMaxPositionDeltaSeconds = parseInt(page.querySelector('#AutoSyncMaxPositionDeltaSeconds').value, 10) || 60;
+                    config.AnyoneCanControlPlayback = page.querySelector('#AnyoneCanControlPlayback').checked;
+                    config.AllowSameUserMultiDeviceSync = page.querySelector('#AllowSameUserMultiDeviceSync').checked;
+                    config.EnablePreRollBumper = page.querySelector('#EnablePreRollBumper').checked;
+                    config.PreRollCooldownHours = parseInt(page.querySelector('#PreRollCooldownHours').value, 10) || 12;
+                    config.EnableToastNotifications = page.querySelector('#EnableToastNotifications').checked;
+                    config.DoublePulseAndroidTvToasts = page.querySelector('#DoublePulseAndroidTvToasts').checked;
+                    config.NotifyOnTransportEvents = page.querySelector('#NotifyOnTransportEvents').checked;
+                    config.DriftThresholdSeconds = parseFloat(page.querySelector('#DriftThresholdSeconds').value) || 4.0;
+                    config.CorrectiveSeekCooldownSeconds = parseInt(page.querySelector('#CorrectiveSeekCooldownSeconds').value, 10) || 15;
+                    config.BarrierTimeoutSeconds = parseInt(page.querySelector('#BarrierTimeoutSeconds').value, 10) || 12;
+                    config.CommandSuppressionSeconds = parseFloat(page.querySelector('#CommandSuppressionSeconds').value) || 5.0;
+                    config.AutoSyncSnoozeMinutes = parseInt(page.querySelector('#AutoSyncSnoozeMinutes').value, 10) || 30;
+
+                    var selectedUsers = [];
+                    var boxes = page.querySelectorAll('.vbsOptInUser');
+                    for (var i = 0; i < boxes.length; i++) {
+                        if (boxes[i].checked) {
+                            selectedUsers.push(boxes[i].getAttribute('data-userid'));
+                        }
+                    }
+                    config.DefaultOptInUserIds = selectedUsers;
+
+                    ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
+                        Dashboard.processPluginConfigurationUpdateResult(result);
+                    });
+                });
+                return false;
+            });
+        })();
+    </script>
+</div>
+</body>
+</html>

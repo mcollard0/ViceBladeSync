@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ViceBladeSync — Household Quick-Sync</title>
+    <style>
+        :root {
+            --bg: #080b12;
+            --panel: #111726;
+            --panel-alt: #172036;
+            --border: rgba(0, 224, 255, 0.22);
+            --cyan: #00e0ff;
+            --violet: #9d5cff;
+            --text: #eef3ff;
+            --muted: #98a6c7;
+            --danger: #ff4f6d;
+            --ok: #2ee59d;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: radial-gradient(circle at top right, rgba(157,92,255,0.16), transparent 45%),
+                        radial-gradient(circle at top left, rgba(0,224,255,0.14), transparent 45%),
+                        var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            padding: 1.25rem;
+        }
+        .wrap { max-width: 960px; margin: 0 auto; }
+        header {
+            display: flex; align-items: center; justify-content: space-between;
+            flex-wrap: wrap; gap: 0.75rem;
+            padding-bottom: 1rem; border-bottom: 1px solid var(--border); margin-bottom: 1.5rem;
+        }
+        .brand h1 {
+            margin: 0; font-size: 1.5rem; letter-spacing: 0.08em;
+            background: linear-gradient(90deg, var(--cyan), #ffffff, var(--violet));
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        }
+        .brand p { margin: 0.25rem 0 0; font-size: 0.88rem; color: var(--muted); }
+        .card {
+            background: var(--panel); border: 1px solid var(--border);
+            border-radius: 12px; padding: 1.2rem; margin-bottom: 1.25rem;
+            box-shadow: 0 12px 30px rgba(0,0,0,0.35);
+        }
+        .card h2 { margin: 0 0 0.85rem; font-size: 1.1rem; display: flex; align-items: center; justify-content: space-between; }
+        .badge {
+            display: inline-block; padding: 0.2rem 0.6rem; border-radius: 999px;
+            font-size: 0.76rem; font-weight: 600; letter-spacing: 0.03em;
+            background: rgba(0,224,255,0.14); color: var(--cyan); border: 1px solid rgba(0,224,255,0.35);
+        }
+        .badge.violet { background: rgba(157,92,255,0.16); color: #cbb2ff; border-color: rgba(157,92,255,0.4); }
+        .badge.ok { background: rgba(46,229,157,0.14); color: var(--ok); border-color: rgba(46,229,157,0.35); }
+        .badge.warn { background: rgba(255,79,109,0.14); color: #ff8fa2; border-color: rgba(255,79,109,0.35); }
+        button {
+            cursor: pointer; border: none; border-radius: 8px;
+            padding: 0.58rem 1rem; font-weight: 600; font-size: 0.88rem;
+            background: linear-gradient(135deg, #00b7ff, #7a4bff); color: #fff;
+            transition: transform 0.1s ease, opacity 0.15s ease;
+        }
+        button:hover { opacity: 0.92; }
+        button:active { transform: scale(0.98); }
+        button.secondary { background: var(--panel-alt); border: 1px solid rgba(255,255,255,0.16); color: var(--text); }
+        button.danger { background: rgba(255,79,109,0.2); border: 1px solid rgba(255,79,109,0.5); color: #ff9eb0; }
+        input[type="text"], input[type="password"], input[type="number"], select {
+            background: #0b101c; border: 1px solid rgba(255,255,255,0.18);
+            color: var(--text); border-radius: 8px; padding: 0.58rem 0.8rem;
+            font-size: 0.92rem; width: 100%;
+        }
+        .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
+        .session-item, .group-item {
+            background: var(--panel-alt); border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 10px; padding: 0.85rem 1rem; margin-bottom: 0.7rem;
+            display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem;
+        }
+        .muted { color: var(--muted); font-size: 0.85rem; }
+        .toast-msg {
+            position: fixed; bottom: 1.2rem; right: 1.2rem;
+            background: #152238; border: 1px solid var(--cyan); color: var(--text);
+            padding: 0.75rem 1.1rem; border-radius: 10px; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+            display: none; z-index: 1000;
+        }
+        #loginSection { max-width: 420px; margin: 3rem auto; }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <header>
+        <div class="brand">
+            <h1>VICEBLADE SYNC</h1>
+            <p>Synchronized Watch Groups • Android TV, Web, Desktop &amp; Mobile</p>
+        </div>
+        <div class="row">
+            <span id="authStatusBadge" class="badge">Connecting...</span>
+            <button type="button" class="secondary" id="refreshBtn">Refresh</button>
+        </div>
+    </header>
+
+    <div id="loginSection" class="card" style="display:none;">
+        <h2>Sign in with Jellyfin</h2>
+        <p class="muted" style="margin-top:0;">Sign in once to manage household sync rooms and Launch Together.</p>
+        <form id="loginForm">
+            <div style="margin-bottom:0.75rem;">
+                <input type="text" id="loginUser" placeholder="Jellyfin Username" required autocomplete="username" />
+            </div>
+            <div style="margin-bottom:0.9rem;">
+                <input type="password" id="loginPass" placeholder="Password (leave blank if none)" autocomplete="current-password" />
+            </div>
+            <button type="submit" style="width:100%;">Connect to ViceBladeSync</button>
+        </form>
+    </div>
+
+    <div id="appSection" style="display:none;">
+        <div class="card">
+            <h2>
+                <span>Active Sync Rooms</span>
+                <span id="autoSyncBadge" class="badge ok">Auto-Sync Active</span>
+            </h2>
+            <div id="groupsContainer" class="muted">No active sync rooms right now. Start playing the same video within 60 seconds on two devices, or use Launch Together below!</div>
+        </div>
+
+        <div class="card">
+            <h2>
+                <span>Connected Devices (Remote-Controllable)</span>
+                <span class="muted" style="font-weight:normal;font-size:0.82rem;">Check 2+ devices to Launch Together</span>
+            </h2>
+            <div id="sessionsContainer" class="muted">Loading sessions...</div>
+        </div>
+
+        <div class="card">
+            <h2>Launch Together (Barrier Start)</h2>
+            <p class="muted" style="margin-top:0;">Search any movie or episode (or pick one currently playing above) and launch synchronized playback across all checked devices.</p>
+            <div class="row" style="margin-bottom:0.75rem;">
+                <div style="flex:1;min-width:220px;">
+                    <input type="text" id="mediaSearchInput" placeholder="Search Movie or Episode title..." />
+                </div>
+                <button type="button" class="secondary" id="searchMediaBtn">Search</button>
+            </div>
+            <div style="margin-bottom:0.8rem;">
+                <select id="mediaSelect">
+                    <option value="">-- Search or select a playing item --</option>
+                </select>
+            </div>
+            <div class="row">
+                <div style="width:180px;">
+                    <input type="number" id="startSecondsInput" min="0" step="1" value="0" placeholder="Start at (sec)" title="Start timestamp in seconds (0 = beginning)" />
+                </div>
+                <button type="button" id="launchTogetherBtn">Launch Synchronized Playback</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div id="uiToast" class="toast-msg"></div>
+
+<script>
+(function () {
+    let accessToken = null;
+    let currentUserId = null;
+    const selectedSessions = new Set();
+    const deviceId = 'vicebladesync-quicksync-' + (localStorage.getItem('vbs_did') || (function () {
+        const id = Math.random().toString(36).slice(2);
+        localStorage.setItem('vbs_did', id);
+        return id;
+    })());
+
+    function showToast(msg) {
+        const el = document.getElementById('uiToast');
+        el.textContent = msg;
+        el.style.display = 'block';
+        clearTimeout(el._t);
+        el._t = setTimeout(() => { el.style.display = 'none'; }, 4000);
+    }
+
+    function discoverStoredToken() {
+        const saved = sessionStorage.getItem('vbs_token');
+        if (saved) {
+            accessToken = saved;
+            currentUserId = sessionStorage.getItem('vbs_uid');
+            return true;
+        }
+        try {
+            const raw = localStorage.getItem('jellyfin_credentials');
+            if (raw) {
+                const creds = JSON.parse(raw);
+                const servers = creds.Servers || [];
+                for (const s of servers) {
+                    if (s.AccessToken) {
+                        accessToken = s.AccessToken;
+                        currentUserId = s.UserId || null;
+                        return true;
+                    }
+                }
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function authHeaders() {
+        const base = `MediaBrowser Client="ViceBladeSync QuickSync", Device="Browser", DeviceId="${deviceId}", Version="1.0.0"`;
+        const h = { 'Content-Type': 'application/json', 'X-Emby-Authorization': accessToken ? `${base}, Token="${accessToken}"` : base };
+        if (accessToken) h['X-MediaBrowser-Token'] = accessToken;
+        return h;
+    }
+
+    async function apiFetch(path, opts = {}) {
+        const res = await fetch(path, Object.assign({}, opts, { headers: Object.assign(authHeaders(), opts.headers || {}) }));
+        if (res.status === 401) {
+            accessToken = null;
+            sessionStorage.removeItem('vbs_token');
+            document.getElementById('loginSection').style.display = 'block';
+            document.getElementById('appSection').style.display = 'none';
+            document.getElementById('authStatusBadge').textContent = 'Sign-In Required';
+            throw new Error('Unauthorized');
+        }
+        if (!res.ok) {
+            const txt = await res.text();
+            throw new Error(txt || ('HTTP ' + res.status));
+        }
+        const ct = res.headers.get('content-type') || '';
+        return ct.includes('application/json') ? res.json() : res.text();
+    }
+
+    function formatTicks(ticks) {
+        if (!ticks || ticks < 0) return '0:00';
+        const sec = Math.floor(ticks / 10000000);
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        const pad = n => (n < 10 ? '0' + n : '' + n);
+        return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+    }
+
+    function esc(s) {
+        const d = document.createElement('div');
+        d.textContent = s || '';
+        return d.innerHTML;
+    }
+
+    async function refreshStatus() {
+        try {
+            const data = await apiFetch('/ViceBladeSync/Status');
+            document.getElementById('loginSection').style.display = 'none';
+            document.getElementById('appSection').style.display = 'block';
+            document.getElementById('authStatusBadge').textContent = 'Connected';
+
+            const autoBadge = document.getElementById('autoSyncBadge');
+            autoBadge.textContent = data.autoSyncEnabled ? `Auto-Sync ON (${data.autoSyncWindowSeconds}s)` : 'Auto-Sync OFF';
+            autoBadge.className = 'badge ' + (data.autoSyncEnabled ? 'ok' : 'warn');
+
+            const groups = data.activeGroups || [];
+            const gEl = document.getElementById('groupsContainer');
+            if (groups.length === 0) {
+                gEl.innerHTML = '<div class="muted">No active sync rooms right now. Start playing the same video within ' + (data.autoSyncWindowSeconds || 60) + 's on two devices, or use Launch Together below.</div>';
+            } else {
+                gEl.innerHTML = groups.map(g => {
+                    const membersHtml = (g.participants || []).map(p => `
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;margin-top:0.45rem;padding:0.4rem 0.65rem;background:rgba(0,0,0,0.22);border-radius:6px;">
+                            <span><strong>${esc(p.userName)}</strong> on ${esc(p.deviceName)} <span class="muted">(${esc(p.client)} • ${formatTicks(p.estimatedPositionTicks)})</span></span>
+                            <button type="button" class="danger vbs-leave-btn" data-sid="${esc(p.sessionId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Break Sync (Watch Alone)</button>
+                        </div>
+                    `).join('');
+                    return `
+                        <div class="group-item" style="display:block;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+                                <div>
+                                    <strong style="font-size:1.02rem;">${esc(g.itemName || g.itemId)}</strong>
+                                    <span class="badge violet" style="margin-left:0.5rem;">${esc(g.phase)}</span>
+                                    <span class="badge ${g.isPaused ? 'warn' : 'ok'}" style="margin-left:0.3rem;">${g.isPaused ? 'Paused' : 'Playing'} @ ${formatTicks(g.estimatedPositionTicks)}</span>
+                                </div>
+                            </div>
+                            <div style="margin-top:0.4rem;">${membersHtml}</div>
+                        </div>
+                    `;
+                }).join('');
+                gEl.querySelectorAll('.vbs-leave-btn').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        const sid = btn.getAttribute('data-sid');
+                        await apiFetch('/ViceBladeSync/Leave', {
+                            method: 'POST',
+                            body: JSON.stringify({ sessionId: sid })
+                        });
+                        showToast('Detached session & snoozed Auto-Sync.');
+                        refreshStatus();
+                    });
+                });
+            }
+
+            const sessions = data.controllableSessions || [];
+            const sEl = document.getElementById('sessionsContainer');
+            const playingItems = [];
+            if (sessions.length === 0) {
+                sEl.innerHTML = '<div class="muted">No active remote-controllable Jellyfin client sessions detected yet. Open Jellyfin on your TV, phone, or browser!</div>';
+            } else {
+                sEl.innerHTML = sessions.map(s => {
+                    if (s.nowPlayingItemId && s.nowPlayingItemName) {
+                        playingItems.push({ id: s.nowPlayingItemId, name: `[Now Playing on ${s.deviceName}] ${s.nowPlayingItemName}`, posSec: Math.floor((s.positionTicks || 0) / 10000000) });
+                    }
+                    const checked = selectedSessions.has(s.sessionId) ? 'checked' : '';
+                    const playingDesc = s.nowPlayingItemName
+                        ? `Playing: ${esc(s.nowPlayingItemName)} (${formatTicks(s.positionTicks)}${s.isPaused ? ', Paused' : ''})`
+                        : 'Idle / Browsing';
+                    const snoozeHtml = s.isSnoozed
+                        ? `<button type="button" class="secondary vbs-unsnooze-btn" data-sid="${esc(s.sessionId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Resume Auto-Sync</button>`
+                        : '';
+                    const joinHtml = (!s.activeGroupId && groups.length > 0)
+                        ? `<button type="button" class="secondary vbs-join-btn" data-sid="${esc(s.sessionId)}" data-gid="${esc(groups[0].groupId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Join Active Room</button>`
+                        : '';
+                    return `
+                        <div class="session-item">
+                            <label style="display:flex;align-items:center;gap:0.75rem;cursor:pointer;flex:1;">
+                                <input type="checkbox" class="vbs-sess-chk" data-sid="${esc(s.sessionId)}" ${checked} style="width:18px;height:18px;" />
+                                <div>
+                                    <div><strong>${esc(s.deviceName)}</strong> <span class="muted">(${esc(s.client)} • ${esc(s.userName)})</span></div>
+                                    <div class="muted">${playingDesc} ${s.isSnoozed ? '• [Auto-Sync Snoozed]' : ''}</div>
+                                </div>
+                            </label>
+                            <div class="row">${snoozeHtml}${joinHtml}</div>
+                        </div>
+                    `;
+                }).join('');
+
+                sEl.querySelectorAll('.vbs-sess-chk').forEach(chk => {
+                    chk.addEventListener('change', () => {
+                        const sid = chk.getAttribute('data-sid');
+                        if (chk.checked) selectedSessions.add(sid);
+                        else selectedSessions.delete(sid);
+                    });
+                });
+                sEl.querySelectorAll('.vbs-unsnooze-btn').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        await apiFetch('/ViceBladeSync/ClearSnooze', {
+                            method: 'POST',
+                            body: JSON.stringify({ sessionId: btn.getAttribute('data-sid') })
+                        });
+                        showToast('Auto-Sync resumed for device.');
+                        refreshStatus();
+                    });
+                });
+                sEl.querySelectorAll('.vbs-join-btn').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        await apiFetch('/ViceBladeSync/Join', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                                groupId: btn.getAttribute('data-gid'),
+                                sessionId: btn.getAttribute('data-sid')
+                            })
+                        });
+                        showToast('Joining active sync room...');
+                        refreshStatus();
+                    });
+                });
+            }
+
+            const sel = document.getElementById('mediaSelect');
+            if (sel.options.length <= 1 && playingItems.length > 0) {
+                for (const pi of playingItems) {
+                    const opt = document.createElement('option');
+                    opt.value = pi.id;
+                    opt.textContent = pi.name;
+                    opt.dataset.pos = pi.posSec;
+                    sel.appendChild(opt);
+                }
+            }
+        } catch (err) {
+            if (err.message !== 'Unauthorized') console.warn(err);
+        }
+    }
+
+    document.getElementById('loginForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const Username = document.getElementById('loginUser').value.trim();
+        const Pw = document.getElementById('loginPass').value;
+        try {
+            const res = await apiFetch('/Users/AuthenticateByName', {
+                method: 'POST',
+                body: JSON.stringify({ Username, Pw })
+            });
+            accessToken = res.AccessToken;
+            currentUserId = res.User && res.User.Id;
+            sessionStorage.setItem('vbs_token', accessToken);
+            if (currentUserId) sessionStorage.setItem('vbs_uid', currentUserId);
+            showToast('Signed in!');
+            refreshStatus();
+        } catch (err) {
+            showToast('Sign-in failed. Check username/password.');
+        }
+    });
+
+    document.getElementById('searchMediaBtn').addEventListener('click', async () => {
+        const term = document.getElementById('mediaSearchInput').value.trim();
+        if (!term) return;
+        try {
+            const q = encodeURIComponent(term);
+            const data = await apiFetch(`/Items?SearchTerm=${q}&IncludeItemTypes=Movie,Episode&Recursive=true&Limit=15`);
+            const sel = document.getElementById('mediaSelect');
+            sel.innerHTML = '';
+            const items = (data && data.Items) || [];
+            if (items.length === 0) {
+                sel.innerHTML = '<option value="">No matching Movies or Episodes found</option>';
+                return;
+            }
+            for (const item of items) {
+                const opt = document.createElement('option');
+                opt.value = item.Id;
+                const label = item.SeriesName ? `${item.SeriesName} — ${item.Name}` : `${item.Name} (${item.ProductionYear || 'Video'})`;
+                opt.textContent = label;
+                sel.appendChild(opt);
+            }
+        } catch (err) {
+            showToast('Search failed: ' + err.message);
+        }
+    });
+
+    document.getElementById('launchTogetherBtn').addEventListener('click', async () => {
+        const itemId = document.getElementById('mediaSelect').value;
+        const sids = Array.from(selectedSessions);
+        if (!itemId) {
+            showToast('Select a movie or episode first.');
+            return;
+        }
+        if (sids.length < 1) {
+            showToast('Check at least 1–2 connected devices above.');
+            return;
+        }
+        const startSec = parseInt(document.getElementById('startSecondsInput').value, 10) || 0;
+        try {
+            await apiFetch('/ViceBladeSync/Launch', {
+                method: 'POST',
+                body: JSON.stringify({
+                    itemId: itemId,
+                    sessionIds: sids,
+                    startPositionTicks: startSec * 10000000
+                })
+            });
+            showToast('Launching synchronized playback!');
+            setTimeout(refreshStatus, 1000);
+        } catch (err) {
+            showToast('Launch failed: ' + err.message);
+        }
+    });
+
+    document.getElementById('refreshBtn').addEventListener('click', refreshStatus);
+
+    if (discoverStoredToken()) {
+        refreshStatus();
+    } else {
+        document.getElementById('loginSection').style.display = 'block';
+        document.getElementById('authStatusBadge').textContent = 'Sign-In Required';
+    }
+    setInterval(() => {
+        if (accessToken) refreshStatus();
+    }, 3000);
+})();
+</script>
+</body>
+</html>
