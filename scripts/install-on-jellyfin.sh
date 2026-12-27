@@ -15,9 +15,12 @@ if [[ ! -f "${DLL_PATH}" ]]; then
     exit 1
 fi
 
-echo "==> Installing plugin into ${PLUGIN_DIR}..."
+echo "==> Installing plugin into ${PLUGIN_DIR} (atomic inode swap)..."
 sudo mkdir -p "${PLUGIN_DIR}"
-sudo cp -f "${DLL_PATH}" "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll"
+sudo cp -f "${DLL_PATH}" "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll.new"
+sudo chown jellyfin:jellyfin "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll.new"
+sudo chmod 644 "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll.new"
+sudo mv -f "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll.new" "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll"
 
 sudo tee "${PLUGIN_DIR}/meta.json" >/dev/null <<'EOF'
 {
