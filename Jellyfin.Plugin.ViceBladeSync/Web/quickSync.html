@@ -127,6 +127,7 @@
                 <span class="muted" style="font-weight:normal;font-size:0.82rem;">Check 2+ devices to Launch Together</span>
             </h2>
             <div id="sessionsContainer" class="muted">Loading sessions...</div>
+            <div id="uncontrollableContainer" style="margin-top:0.85rem;display:none;"></div>
         </div>
 
         <div class="card">
@@ -144,9 +145,10 @@
                 </select>
             </div>
             <div class="row">
-                <div style="width:180px;">
-                    <input type="number" id="startSecondsInput" min="0" step="1" value="0" placeholder="Start at (sec)" title="Start timestamp in seconds (0 = beginning)" />
+                <div style="width:210px;">
+                    <input type="text" id="startTimeInput" value="0:00" placeholder="Start at (0:00 or 2:00:00)" title="Start timestamp as HH:MM:SS, MM:SS, or seconds (0:00 = beginning)" />
                 </div>
+                <button type="button" class="secondary" id="useLivePosBtn" style="display:none;">Use Live Time</button>
                 <button type="button" id="launchTogetherBtn">Launch Synchronized Playback</button>
             </div>
         </div>
@@ -159,7 +161,10 @@
 (function () {
     let accessToken = null;
     let currentUserId = null;
+    let isReusedWebToken = false;
+    let hasManualSearch = false;
     const selectedSessions = new Set();
+    const roomSeekDrafts = new Map();
     const deviceId = 'vicebladesync-quicksync-' + (localStorage.getItem('vbs_did') || (function () {
         const id = Math.random().toString(36).slice(2);
         localStorage.setItem('vbs_did', id);
@@ -179,6 +184,7 @@
         if (saved) {
             accessToken = saved;
             currentUserId = sessionStorage.getItem('vbs_uid');
+            isReusedWebToken = false;
             return true;
         }
         try {
@@ -190,6 +196,7 @@
                     if (s.AccessToken) {
                         accessToken = s.AccessToken;
                         currentUserId = s.UserId || null;
+                        isReusedWebToken = true;
                         return true;
                     }
                 }
@@ -199,9 +206,15 @@
     }
 
     function authHeaders() {
-        const base = `MediaBrowser Client="ViceBladeSync QuickSync", Device="Browser", DeviceId="${deviceId}", Version="1.0.0"`;
-        const h = { 'Content-Type': 'application/json', 'X-Emby-Authorization': accessToken ? `${base}, Token="${accessToken}"` : base };
-        if (accessToken) h['X-MediaBrowser-Token'] = accessToken;
+        const h = { 'Content-Type': 'application/json' };
+        if (accessToken && isReusedWebToken) {
+            // Reusing Jellyfin Web's existing token: send Token-only MediaBrowser auth so Jellyfin
+            // resolves the browser's own Devices row without overwriting its DeviceName/AppVersion.
+            h['Authorization'] = `MediaBrowser Token="${accessToken}"`;
+        } else {
+            const base = `MediaBrowser Client="ViceBladeSync QuickSync", Device="Browser", DeviceId="${deviceId}", Version="1.0.0"`;
+            h['Authorization'] = accessToken ? `${base}, Token="${accessToken}"` : base;
+        }
         return h;
     }
 
@@ -209,6 +222,7 @@
         const res = await fetch(path, Object.assign({}, opts, { headers: Object.assign(authHeaders(), opts.headers || {}) }));
         if (res.status === 401) {
             accessToken = null;
+            isReusedWebToken = false;
             sessionStorage.removeItem('vbs_token');
             document.getElementById('loginSection').style.display = 'block';
             document.getElementById('appSection').style.display = 'none';
@@ -233,10 +247,37 @@
         return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
     }
 
+    function parseTimeToTicks(raw) {
+        const str = (raw || '').trim();
+        if (!str) return 0;
+        if (/^\d+(\.\d+)?$/.test(str)) {
+            return Math.max(0, Math.round(parseFloat(str) * 10000000));
+        }
+        const parts = str.split(':').map(p => p.trim());
+        if (parts.length < 2 || parts.length > 3 || parts.some(p => !/^\d+(\.\d+)?$/.test(p))) {
+            return null;
+        }
+        let totalSec = 0;
+        if (parts.length === 3) {
+            totalSec = parseInt(parts[0], 10) * 3600 + parseInt(parts[1], 10) * 60 + parseFloat(parts[2]);
+        } else {
+            totalSec = parseInt(parts[0], 10) * 60 + parseFloat(parts[1]);
+        }
+        return Math.max(0, Math.round(totalSec * 10000000));
+    }
+
     function esc(s) {
         const d = document.createElement('div');
         d.textContent = s || '';
         return d.innerHTML;
+    }
+
+    function formatDeviceLabel(deviceName, sessionId, deviceCounts) {
+        const base = deviceName || 'Device';
+        if ((deviceCounts[base] || 0) > 1 && sessionId) {
+            return `${base} #${sessionId.slice(0, 4)}`;
+        }
+        return base;
     }
 
     async function refreshStatus() {
@@ -251,30 +292,175 @@
             autoBadge.className = 'badge ' + (data.autoSyncEnabled ? 'ok' : 'warn');
 
             const groups = data.activeGroups || [];
+            const sessions = data.controllableSessions || [];
+            const uncontrollable = data.uncontrollablePlayingSessions || [];
+
+            const deviceCounts = {};
+            const countedSessionIds = new Set();
+            for (const s of [...sessions, ...uncontrollable]) {
+                if (s.sessionId && !countedSessionIds.has(s.sessionId)) {
+                    countedSessionIds.add(s.sessionId);
+                    const dn = s.deviceName || 'Device';
+                    deviceCounts[dn] = (deviceCounts[dn] || 0) + 1;
+                }
+            }
+            for (const g of groups) {
+                for (const p of (g.participants || [])) {
+                    if (p.sessionId && !countedSessionIds.has(p.sessionId)) {
+                        countedSessionIds.add(p.sessionId);
+                        const dn = p.deviceName || 'Device';
+                        deviceCounts[dn] = (deviceCounts[dn] || 0) + 1;
+                    }
+                }
+            }
+
             const gEl = document.getElementById('groupsContainer');
+            // Preserve any active room seek input draft & cursor focus across 3s live refreshes
+            let focusedSeekState = null;
+            gEl.querySelectorAll('.vbs-room-seek-input').forEach(inp => {
+                const gid = inp.getAttribute('data-gid');
+                if (gid) roomSeekDrafts.set(gid, inp.value);
+                if (document.activeElement === inp && gid) {
+                    focusedSeekState = {
+                        gid,
+                        start: inp.selectionStart,
+                        end: inp.selectionEnd
+                    };
+                }
+            });
+
             if (groups.length === 0) {
                 gEl.innerHTML = '<div class="muted">No active sync rooms right now. Start playing the same video within ' + (data.autoSyncWindowSeconds || 60) + 's on two devices, or use Launch Together below.</div>';
             } else {
                 gEl.innerHTML = groups.map(g => {
-                    const membersHtml = (g.participants || []).map(p => `
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;margin-top:0.45rem;padding:0.4rem 0.65rem;background:rgba(0,0,0,0.22);border-radius:6px;">
-                            <span><strong>${esc(p.userName)}</strong> on ${esc(p.deviceName)} <span class="muted">(${esc(p.client)} • ${formatTicks(p.estimatedPositionTicks)})</span></span>
+                    const draftVal = roomSeekDrafts.get(g.groupId) || '';
+                    const membersHtml = (g.participants || []).map(p => {
+                        const leaderBadge = p.isLeader
+                            ? '<span class="badge" style="margin-left:0.35rem;">Leader</span>'
+                            : '';
+                        const bridgedBadge = p.isBridgedSession
+                            ? `<span class="badge violet" style="margin-left:0.35rem;" title="Commands bridged via ${esc(p.transportClient || 'WebSocket')}">WS Bridged</span>`
+                            : '';
+                        const drift = typeof p.driftSeconds === 'number' ? p.driftSeconds : 0;
+                        const absDrift = Math.abs(drift);
+                        const driftText = absDrift <= 1.5
+                            ? 'In Sync'
+                            : `Δ ${drift > 0 ? '+' : ''}${drift.toFixed(1)}s`;
+                        const driftClass = absDrift <= 1.5 ? 'ok' : 'warn';
+                        return `
+                        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.6rem;margin-top:0.45rem;padding:0.45rem 0.65rem;background:rgba(0,0,0,0.22);border-radius:6px;">
+                            <div>
+                                <strong>${esc(p.userName)}</strong> on <strong>${esc(formatDeviceLabel(p.deviceName, p.sessionId, deviceCounts))}</strong>${leaderBadge}${bridgedBadge}
+                                <span class="muted" style="margin-left:0.35rem;">(${esc(p.client)} • ${formatTicks(p.estimatedPositionTicks)}${p.isPaused ? ', Paused' : ''})</span>
+                                <span class="badge ${driftClass}" style="margin-left:0.35rem;">${esc(driftText)}</span>
+                            </div>
                             <button type="button" class="danger vbs-leave-btn" data-sid="${esc(p.sessionId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Break Sync (Watch Alone)</button>
                         </div>
-                    `).join('');
+                        `;
+                    }).join('');
+                    const toggleCmd = g.isPaused ? 'Resume' : 'Pause';
+                    const toggleLabel = g.isPaused ? 'Resume Room' : 'Pause Room';
                     return `
                         <div class="group-item" style="display:block;">
-                            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.6rem;">
                                 <div>
                                     <strong style="font-size:1.02rem;">${esc(g.itemName || g.itemId)}</strong>
                                     <span class="badge violet" style="margin-left:0.5rem;">${esc(g.phase)}</span>
                                     <span class="badge ${g.isPaused ? 'warn' : 'ok'}" style="margin-left:0.3rem;">${g.isPaused ? 'Paused' : 'Playing'} @ ${formatTicks(g.estimatedPositionTicks)}</span>
                                 </div>
+                                <div class="row" style="gap:0.45rem;">
+                                    <button type="button" class="secondary vbs-room-cmd-btn" data-gid="${esc(g.groupId)}" data-cmd="${toggleCmd}" style="padding:0.35rem 0.7rem;font-size:0.8rem;">${toggleLabel}</button>
+                                    <button type="button" class="secondary vbs-room-cmd-btn" data-gid="${esc(g.groupId)}" data-cmd="ReSync" style="padding:0.35rem 0.7rem;font-size:0.8rem;" title="Pause, align all devices to exact frame, and release together">Re-Sync All</button>
+                                    <button type="button" class="secondary vbs-room-delta-btn" data-gid="${esc(g.groupId)}" data-delta="-30" style="padding:0.35rem 0.6rem;font-size:0.8rem;">-30s</button>
+                                    <button type="button" class="secondary vbs-room-delta-btn" data-gid="${esc(g.groupId)}" data-delta="30" style="padding:0.35rem 0.6rem;font-size:0.8rem;">+30s</button>
+                                    <input type="text" class="vbs-room-seek-input" data-gid="${esc(g.groupId)}" value="${esc(draftVal)}" placeholder="${formatTicks(g.estimatedPositionTicks)}" title="Jump all devices in room to HH:MM:SS or MM:SS (e.g. 2:00:00)" style="width:98px;padding:0.32rem 0.5rem;font-size:0.82rem;" />
+                                    <button type="button" class="vbs-room-seek-btn" data-gid="${esc(g.groupId)}" style="padding:0.35rem 0.7rem;font-size:0.8rem;">Seek</button>
+                                </div>
                             </div>
-                            <div style="margin-top:0.4rem;">${membersHtml}</div>
+                            <div style="margin-top:0.5rem;">${membersHtml}</div>
                         </div>
                     `;
                 }).join('');
+
+                if (focusedSeekState) {
+                    const restored = gEl.querySelector(`.vbs-room-seek-input[data-gid="${CSS.escape(focusedSeekState.gid)}"]`);
+                    if (restored) {
+                        restored.focus();
+                        try { restored.setSelectionRange(focusedSeekState.start, focusedSeekState.end); } catch (_) {}
+                    }
+                }
+
+                gEl.querySelectorAll('.vbs-room-seek-input').forEach(inp => {
+                    inp.addEventListener('input', () => {
+                        roomSeekDrafts.set(inp.getAttribute('data-gid'), inp.value);
+                    });
+                    inp.addEventListener('keydown', (ev) => {
+                        if (ev.key === 'Enter') {
+                            ev.preventDefault();
+                            const btn = gEl.querySelector(`.vbs-room-seek-btn[data-gid="${CSS.escape(inp.getAttribute('data-gid'))}"]`);
+                            if (btn) btn.click();
+                        }
+                    });
+                });
+
+                gEl.querySelectorAll('.vbs-room-cmd-btn').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        const gid = btn.getAttribute('data-gid');
+                        const cmd = btn.getAttribute('data-cmd');
+                        try {
+                            await apiFetch('/ViceBladeSync/ControlGroup', {
+                                method: 'POST',
+                                body: JSON.stringify({ groupId: gid, command: cmd })
+                            });
+                            showToast(cmd === 'ReSync' ? 'Re-aligning all devices in room...' : `${cmd} sent to room.`);
+                            refreshStatus();
+                        } catch (err) {
+                            showToast('Room control failed: ' + err.message);
+                        }
+                    });
+                });
+
+                gEl.querySelectorAll('.vbs-room-delta-btn').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        const gid = btn.getAttribute('data-gid');
+                        const delta = parseFloat(btn.getAttribute('data-delta')) || 0;
+                        try {
+                            const res = await apiFetch('/ViceBladeSync/ControlGroup', {
+                                method: 'POST',
+                                body: JSON.stringify({ groupId: gid, command: 'Seek', deltaSeconds: delta })
+                            });
+                            showToast(`Seeked room to ${formatTicks(res.targetPositionTicks)}!`);
+                            refreshStatus();
+                        } catch (err) {
+                            showToast('Seek failed: ' + err.message);
+                        }
+                    });
+                });
+
+                gEl.querySelectorAll('.vbs-room-seek-btn').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        const gid = btn.getAttribute('data-gid');
+                        const inp = gEl.querySelector(`.vbs-room-seek-input[data-gid="${CSS.escape(gid)}"]`);
+                        const ticks = parseTimeToTicks(inp ? inp.value : '');
+                        if (ticks === null || !inp || !inp.value.trim()) {
+                            showToast('Enter a timestamp like 2:00:00 or 45:30.');
+                            return;
+                        }
+                        try {
+                            await apiFetch('/ViceBladeSync/ControlGroup', {
+                                method: 'POST',
+                                body: JSON.stringify({ groupId: gid, command: 'Seek', positionTicks: ticks })
+                            });
+                            roomSeekDrafts.delete(gid);
+                            if (inp) inp.value = '';
+                            showToast(`Seeked room to ${formatTicks(ticks)}!`);
+                            refreshStatus();
+                        } catch (err) {
+                            showToast('Seek failed: ' + err.message);
+                        }
+                    });
+                });
+
                 gEl.querySelectorAll('.vbs-leave-btn').forEach(btn => {
                     btn.addEventListener('click', async () => {
                         const sid = btn.getAttribute('data-sid');
@@ -288,32 +474,43 @@
                 });
             }
 
-            const sessions = data.controllableSessions || [];
             const sEl = document.getElementById('sessionsContainer');
-            const playingItems = [];
+            const playingByItemId = new Map();
             if (sessions.length === 0) {
                 sEl.innerHTML = '<div class="muted">No active remote-controllable Jellyfin client sessions detected yet. Open Jellyfin on your TV, phone, or browser!</div>';
             } else {
                 sEl.innerHTML = sessions.map(s => {
+                    const label = formatDeviceLabel(s.deviceName, s.sessionId, deviceCounts);
                     if (s.nowPlayingItemId && s.nowPlayingItemName) {
-                        playingItems.push({ id: s.nowPlayingItemId, name: `[Now Playing on ${s.deviceName}] ${s.nowPlayingItemName}`, posSec: Math.floor((s.positionTicks || 0) / 10000000) });
+                        const entry = playingByItemId.get(s.nowPlayingItemId) || {
+                            id: s.nowPlayingItemId,
+                            title: s.nowPlayingItemName,
+                            devices: [],
+                            posSec: Math.floor((s.positionTicks || 0) / 10000000)
+                        };
+                        entry.devices.push(label);
+                        playingByItemId.set(s.nowPlayingItemId, entry);
                     }
                     const checked = selectedSessions.has(s.sessionId) ? 'checked' : '';
                     const playingDesc = s.nowPlayingItemName
                         ? `Playing: ${esc(s.nowPlayingItemName)} (${formatTicks(s.positionTicks)}${s.isPaused ? ', Paused' : ''})`
                         : 'Idle / Browsing';
+                    const bridgeBadge = s.isBridgedSession
+                        ? `<span class="badge violet" style="margin-left:0.4rem;" title="HTTP playback session bridged to active ${esc(s.transportClient || 'WebSocket')} transport">WS Bridged</span>`
+                        : '';
                     const snoozeHtml = s.isSnoozed
                         ? `<button type="button" class="secondary vbs-unsnooze-btn" data-sid="${esc(s.sessionId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Resume Auto-Sync</button>`
                         : '';
-                    const joinHtml = (!s.activeGroupId && groups.length > 0)
-                        ? `<button type="button" class="secondary vbs-join-btn" data-sid="${esc(s.sessionId)}" data-gid="${esc(groups[0].groupId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Join Active Room</button>`
+                    const targetGroup = groups.find(g => g.itemId === s.nowPlayingItemId) || groups[0];
+                    const joinHtml = (!s.activeGroupId && targetGroup)
+                        ? `<button type="button" class="secondary vbs-join-btn" data-sid="${esc(s.sessionId)}" data-gid="${esc(targetGroup.groupId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Join Active Room</button>`
                         : '';
                     return `
                         <div class="session-item">
                             <label style="display:flex;align-items:center;gap:0.75rem;cursor:pointer;flex:1;">
                                 <input type="checkbox" class="vbs-sess-chk" data-sid="${esc(s.sessionId)}" ${checked} style="width:18px;height:18px;" />
                                 <div>
-                                    <div><strong>${esc(s.deviceName)}</strong> <span class="muted">(${esc(s.client)} • ${esc(s.userName)})</span></div>
+                                    <div><strong>${esc(label)}</strong>${bridgeBadge} <span class="muted">(${esc(s.client)} • ${esc(s.userName)})</span></div>
                                     <div class="muted">${playingDesc} ${s.isSnoozed ? '• [Auto-Sync Snoozed]' : ''}</div>
                                 </div>
                             </label>
@@ -354,16 +551,43 @@
                 });
             }
 
+            const uEl = document.getElementById('uncontrollableContainer');
+            if (uncontrollable.length === 0) {
+                uEl.style.display = 'none';
+                uEl.innerHTML = '';
+            } else {
+                uEl.style.display = 'block';
+                uEl.innerHTML = '<div class="muted" style="margin-bottom:0.45rem;font-weight:600;color:#ff8fa2;">Playing Sessions Without Remote Control (Cannot Be Synced)</div>'
+                    + uncontrollable.map(u => {
+                        const label = formatDeviceLabel(u.deviceName, u.sessionId, deviceCounts);
+                        return `
+                            <div class="session-item" style="opacity:0.8;border-color:rgba(255,79,109,0.28);">
+                                <div>
+                                    <div><strong>${esc(label)}</strong> <span class="badge warn" style="margin-left:0.4rem;">Not Controllable</span> <span class="muted">(${esc(u.client)} • ${esc(u.userName)})</span></div>
+                                    <div class="muted">Playing: ${esc(u.nowPlayingItemName || u.nowPlayingItemId)} (${formatTicks(u.positionTicks)}${u.isPaused ? ', Paused' : ''}) • ${esc(u.reason || 'No active WebSocket')}</div>
+                                </div>
+                            </div>
+                        `;
+                    }).join('');
+            }
+
             const sel = document.getElementById('mediaSelect');
-            if (sel.options.length <= 1 && playingItems.length > 0) {
-                for (const pi of playingItems) {
+            if (!hasManualSearch && playingByItemId.size > 0) {
+                const prevVal = sel.value;
+                sel.innerHTML = '<option value="">-- Search or select a playing item --</option>';
+                for (const pi of playingByItemId.values()) {
                     const opt = document.createElement('option');
                     opt.value = pi.id;
-                    opt.textContent = pi.name;
+                    const devDesc = pi.devices.length === 1 ? pi.devices[0] : `${pi.devices.length} devices`;
+                    opt.textContent = `[Now Playing on ${devDesc}] ${pi.title}`;
                     opt.dataset.pos = pi.posSec;
                     sel.appendChild(opt);
                 }
+                if (prevVal && playingByItemId.has(prevVal)) {
+                    sel.value = prevVal;
+                }
             }
+            updateLivePosButton();
         } catch (err) {
             if (err.message !== 'Unauthorized') console.warn(err);
         }
@@ -374,12 +598,14 @@
         const Username = document.getElementById('loginUser').value.trim();
         const Pw = document.getElementById('loginPass').value;
         try {
+            isReusedWebToken = false;
             const res = await apiFetch('/Users/AuthenticateByName', {
                 method: 'POST',
                 body: JSON.stringify({ Username, Pw })
             });
             accessToken = res.AccessToken;
             currentUserId = res.User && res.User.Id;
+            isReusedWebToken = false;
             sessionStorage.setItem('vbs_token', accessToken);
             if (currentUserId) sessionStorage.setItem('vbs_uid', currentUserId);
             showToast('Signed in!');
@@ -391,7 +617,12 @@
 
     document.getElementById('searchMediaBtn').addEventListener('click', async () => {
         const term = document.getElementById('mediaSearchInput').value.trim();
-        if (!term) return;
+        if (!term) {
+            hasManualSearch = false;
+            refreshStatus();
+            return;
+        }
+        hasManualSearch = true;
         try {
             const q = encodeURIComponent(term);
             const data = await apiFetch(`/Items?SearchTerm=${q}&IncludeItemTypes=Movie,Episode&Recursive=true&Limit=15`);
@@ -414,6 +645,35 @@
         }
     });
 
+    function updateLivePosButton() {
+        const sel = document.getElementById('mediaSelect');
+        const btn = document.getElementById('useLivePosBtn');
+        const opt = sel.options[sel.selectedIndex];
+        const posSec = opt && opt.dataset && opt.dataset.pos ? parseInt(opt.dataset.pos, 10) : 0;
+        if (posSec > 0) {
+            btn.style.display = 'inline-block';
+            btn.textContent = `Use Live (${formatTicks(posSec * 10000000)})`;
+            btn.dataset.posTicks = String(posSec * 10000000);
+        } else {
+            btn.style.display = 'none';
+        }
+    }
+
+    document.getElementById('mediaSelect').addEventListener('change', () => {
+        updateLivePosButton();
+        const inp = document.getElementById('startTimeInput');
+        const btn = document.getElementById('useLivePosBtn');
+        if (btn.style.display !== 'none' && (!inp.value.trim() || inp.value.trim() === '0' || inp.value.trim() === '0:00')) {
+            inp.value = formatTicks(parseInt(btn.dataset.posTicks || '0', 10));
+        }
+    });
+
+    document.getElementById('useLivePosBtn').addEventListener('click', () => {
+        const btn = document.getElementById('useLivePosBtn');
+        const ticks = parseInt(btn.dataset.posTicks || '0', 10);
+        document.getElementById('startTimeInput').value = formatTicks(ticks);
+    });
+
     document.getElementById('launchTogetherBtn').addEventListener('click', async () => {
         const itemId = document.getElementById('mediaSelect').value;
         const sids = Array.from(selectedSessions);
@@ -425,14 +685,18 @@
             showToast('Check at least 1–2 connected devices above.');
             return;
         }
-        const startSec = parseInt(document.getElementById('startSecondsInput').value, 10) || 0;
+        const startTicks = parseTimeToTicks(document.getElementById('startTimeInput').value);
+        if (startTicks === null) {
+            showToast('Invalid timestamp. Use HH:MM:SS, MM:SS, or seconds.');
+            return;
+        }
         try {
             await apiFetch('/ViceBladeSync/Launch', {
                 method: 'POST',
                 body: JSON.stringify({
                     itemId: itemId,
                     sessionIds: sids,
-                    startPositionTicks: startSec * 10000000
+                    startPositionTicks: startTicks
                 })
             });
             showToast('Launching synchronized playback!');

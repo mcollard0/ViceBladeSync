@@ -170,12 +170,34 @@
                     if (!data) return;
                     var groups = data.activeGroups || [];
                     var sessions = data.controllableSessions || [];
-                    var html = '<div><strong>Controllable Sessions Online:</strong> ' + sessions.length + ' &nbsp;|&nbsp; <strong>Active Sync Groups:</strong> ' + groups.length + '</div>';
+                    var uncontrollable = data.uncontrollablePlayingSessions || [];
+                    var bridgedCount = sessions.filter(function (s) { return !!s.isBridgedSession; }).length;
+                    var devCounts = {};
+                    var seenSids = {};
+                    var allItems = sessions.concat(uncontrollable);
+                    for (var k = 0; k < allItems.length; k++) {
+                        var st = allItems[k];
+                        if (st.sessionId && !seenSids[st.sessionId]) {
+                            seenSids[st.sessionId] = true;
+                            var dn = st.deviceName || 'Device';
+                            devCounts[dn] = (devCounts[dn] || 0) + 1;
+                        }
+                    }
+                    var html = '<div><strong>Controllable Sessions Online:</strong> ' + sessions.length
+                        + (bridgedCount > 0 ? (' (' + bridgedCount + ' bridged)') : '')
+                        + ' &nbsp;|&nbsp; <strong>Active Sync Groups:</strong> ' + groups.length
+                        + (uncontrollable.length > 0 ? (' &nbsp;|&nbsp; <strong>Non-Controllable Playing:</strong> ' + uncontrollable.length) : '')
+                        + '</div>';
                     if (groups.length > 0) {
                         for (var i = 0; i < groups.length; i++) {
                             var g = groups[i];
                             var members = (g.participants || []).map(function (p) {
-                                return escapeHtml(p.userName + ' @ ' + p.deviceName + ' (' + p.client + ')');
+                                var baseDev = p.deviceName || 'Device';
+                                var devLabel = (devCounts[baseDev] > 1 && p.sessionId)
+                                    ? (baseDev + ' #' + p.sessionId.slice(0, 4))
+                                    : baseDev;
+                                var clientDesc = p.client + (p.isBridgedSession ? ', WS Bridged' : '');
+                                return escapeHtml(p.userName + ' @ ' + devLabel + ' (' + clientDesc + ')');
                             }).join(', ');
                             html += '<div style="margin-top:0.6em;padding:0.55em 0.8em;background:rgba(255,255,255,0.05);border-radius:6px;">'
                                 + '<strong>' + escapeHtml(g.itemName || g.itemId) + '</strong> '

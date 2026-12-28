@@ -25,6 +25,17 @@ public enum SyncGroupPhase
 }
 
 /// <summary>
+/// Room-wide operator transport commands issued from the Quick-Sync portal.
+/// </summary>
+public enum GroupControlCommand
+{
+    Pause = 0,
+    Resume = 1,
+    Seek = 2,
+    ReSync = 3,
+}
+
+/// <summary>
 /// Lightweight, immutable snapshot of a Jellyfin client session at an event or watchdog instant.
 /// </summary>
 public sealed record SessionSnapshot(
@@ -39,7 +50,19 @@ public sealed record SessionSnapshot(
     string? NowPlayingItemName,
     long? PositionTicks,
     bool IsPaused,
-    DateTimeOffset LastPlaybackCheckInUtc);
+    DateTimeOffset LastPlaybackCheckInUtc,
+    string? CommandSessionId = null,
+    bool IsBridgedSession = false,
+    string? TransportClientName = null,
+    string? UncontrollableReason = null)
+{
+    /// <summary>
+    /// Gets the session ID that owns the live WebSocket controller for outbound commands.
+    /// Equals <see cref="SessionId"/> for unified sessions, or the paired WebSocket sibling ID for split sessions.
+    /// </summary>
+    public string EffectiveCommandSessionId =>
+        string.IsNullOrEmpty(CommandSessionId) ? SessionId : CommandSessionId;
+}
 
 /// <summary>
 /// Tracks short-lived suppression expectations after the plugin dispatches a remote command to a session,
@@ -85,7 +108,19 @@ public sealed class ParticipantState
 
     public DateTimeOffset? LastCorrectiveSeekUtc { get; set; }
 
+    public DateTimeOffset? LostControlSinceUtc { get; set; }
+
+    public bool IsBridgedSession { get; set; }
+
+    public string? TransportClientName { get; set; }
+
     public CommandSuppressionWindow? Suppression { get; set; }
+
+    /// <summary>
+    /// Gets a short 4-character session identifier tag used to disambiguate identical device models in logs and UI.
+    /// </summary>
+    public string ShortSessionTag =>
+        SessionId.Length >= 4 ? SessionId[..4] : SessionId;
 
     /// <summary>
     /// Gets a value indicating whether this client is an Android TV client where native OS toasts are brief.

@@ -189,6 +189,142 @@ public sealed class SyncDecisionEngine
         TryReleaseBarrierIfReady(group, config, nowUtc, actions);
     }
 
+    /// <summary>
+    /// Applies a room-wide operator command (Pause, Resume, Seek, or Barrier Re-Sync) across all participants
+    /// in <paramref name="group"/> with appropriate echo-suppression windows.
+    /// </summary>
+    public long ApplyOperatorControl(
+        SyncGroup group,
+        GroupControlCommand command,
+        long? positionTicks,
+        long? deltaTicks,
+        PluginConfiguration config,
+        DateTimeOffset nowUtc,
+        List<SyncAction> actions)
+    {
+        var currentPos = group.Phase == SyncGroupPhase.Synced
+            ? group.EstimateGroupPositionTicks(nowUtc)
+            : group.BarrierTargetTicks;
+
+        var targetPos = positionTicks.HasValue
+            ? Math.Max(0L, positionTicks.Value)
+            : deltaTicks.HasValue
+                ? Math.Max(0L, currentPos + deltaTicks.Value)
+                : Math.Max(0L, currentPos);
+
+        switch (command)
+        {
+            case GroupControlCommand.ReSync:
+                TransitionToBarrier(group, targetPos, config, nowUtc, actions, announceToast: true);
+                return targetPos;
+
+            case GroupControlCommand.Pause:
+                group.PendingLaunchSessionIds.Clear();
+                group.Phase = SyncGroupPhase.Synced;
+                group.SetAnchor(targetPos, isPaused: true, nowUtc);
+
+                foreach (var p in group.Participants.Values)
+                {
+                    var pEst = p.EstimatePositionTicks(nowUtc);
+                    var align = positionTicks.HasValue
+                        || deltaTicks.HasValue
+                        || Math.Abs(pEst - targetPos) > TimeSpan.FromSeconds(2.0).Ticks;
+
+                    if (align)
+                    {
+                        actions.Add(new SyncAction(SyncActionKind.Seek, p.SessionId, PositionTicks: targetPos));
+                    }
+
+                    actions.Add(new SyncAction(SyncActionKind.Pause, p.SessionId, DelayMs: align ? 120 : 0));
+                    p.IsPaused = true;
+                    p.BarrierReady = true;
+                    p.LastReportedPositionTicks = align ? targetPos : pEst;
+                    p.LastReportUtc = nowUtc;
+                    p.Suppression = CreateSuppression(
+                        expectedPaused: true,
+                        targetTicks: align ? targetPos : null,
+                        config,
+                        nowUtc);
+                }
+
+                return targetPos;
+
+            case GroupControlCommand.Resume:
+                if (group.Phase != SyncGroupPhase.Synced)
+                {
+                    group.BarrierTargetTicks = targetPos;
+                    ReleaseBarrier(group, config, nowUtc, actions, timedOut: true);
+                    return targetPos;
+                }
+
+                group.SetAnchor(targetPos, isPaused: false, nowUtc);
+                foreach (var p in group.Participants.Values)
+                {
+                    var pEst = p.EstimatePositionTicks(nowUtc);
+                    var align = positionTicks.HasValue
+                        || deltaTicks.HasValue
+                        || Math.Abs(pEst - targetPos) > KeyframeSnapToleranceTicks;
+
+                    if (align)
+                    {
+                        actions.Add(new SyncAction(SyncActionKind.Seek, p.SessionId, PositionTicks: targetPos));
+                    }
+
+                    actions.Add(new SyncAction(SyncActionKind.Unpause, p.SessionId, DelayMs: align ? 150 : 0));
+                    p.IsPaused = false;
+                    p.LastReportedPositionTicks = align ? targetPos : pEst;
+                    p.LastReportUtc = nowUtc;
+                    p.Suppression = CreateSuppression(
+                        expectedPaused: false,
+                        targetTicks: align ? targetPos : null,
+                        config,
+                        nowUtc);
+                }
+
+                return targetPos;
+
+            case GroupControlCommand.Seek:
+                if (group.Phase != SyncGroupPhase.Synced)
+                {
+                    TransitionToBarrier(group, targetPos, config, nowUtc, actions, announceToast: true);
+                    return targetPos;
+                }
+
+                group.SetAnchor(targetPos, group.GroupIsPaused, nowUtc);
+                foreach (var p in group.Participants.Values)
+                {
+                    p.LastReportedPositionTicks = targetPos;
+                    p.LastReportUtc = nowUtc;
+                    p.Suppression = CreateSuppression(
+                        expectedPaused: group.GroupIsPaused,
+                        targetTicks: targetPos,
+                        config,
+                        nowUtc);
+
+                    actions.Add(new SyncAction(SyncActionKind.Seek, p.SessionId, PositionTicks: targetPos));
+                    if (group.GroupIsPaused)
+                    {
+                        actions.Add(new SyncAction(SyncActionKind.Pause, p.SessionId, DelayMs: 150));
+                    }
+
+                    if (config.EnableToastNotifications && config.NotifyOnTransportEvents)
+                    {
+                        actions.Add(new SyncAction(
+                            SyncActionKind.Toast,
+                            p.SessionId,
+                            ToastHeader: "ViceBladeSync",
+                            ToastText: $"Room seeked to {FormatTimestamp(targetPos)}",
+                            ToastTimeoutMs: 3500));
+                    }
+                }
+
+                return targetPos;
+
+            default:
+                return targetPos;
+        }
+    }
+
     private void EvaluateBarrierReport(
         SyncGroup group,
         ParticipantState actor,

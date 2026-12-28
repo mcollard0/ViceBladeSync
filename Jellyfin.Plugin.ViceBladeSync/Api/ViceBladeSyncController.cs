@@ -141,6 +141,70 @@ public sealed class ViceBladeSyncController : ControllerBase
         _syncGroupManager.ClearSnooze(request.SessionId);
         return Ok(new { cleared = true });
     }
+
+    /// <summary>
+    /// Applies a room-wide transport action (Pause, Resume, Seek, or Barrier Re-Sync) to an active sync group.
+    /// </summary>
+    [HttpPost("ControlGroup")]
+    [Authorize]
+    [Produces(MediaTypeNames.Application.Json)]
+    public async Task<ActionResult> ControlGroup(
+        [FromBody] ControlGroupRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.GroupId) || string.IsNullOrWhiteSpace(request.Command))
+        {
+            return BadRequest("GroupId and Command are required.");
+        }
+
+        GroupControlCommand parsedCommand;
+        switch (request.Command.Trim().ToLowerInvariant())
+        {
+            case "pause":
+                parsedCommand = GroupControlCommand.Pause;
+                break;
+            case "resume":
+            case "unpause":
+            case "play":
+                parsedCommand = GroupControlCommand.Resume;
+                break;
+            case "seek":
+                parsedCommand = GroupControlCommand.Seek;
+                break;
+            case "resync":
+            case "align":
+            case "barrier":
+                parsedCommand = GroupControlCommand.ReSync;
+                break;
+            default:
+                return BadRequest($"Unsupported room command '{request.Command}'. Expected Pause, Resume, Seek, or ReSync.");
+        }
+
+        long? deltaTicks = request.DeltaSeconds.HasValue
+            ? (long)Math.Round(request.DeltaSeconds.Value * TimeSpan.TicksPerSecond)
+            : null;
+
+        try
+        {
+            var targetTicks = await _syncGroupManager.ControlGroupAsync(
+                request.GroupId,
+                parsedCommand,
+                request.PositionTicks,
+                deltaTicks,
+                cancellationToken).ConfigureAwait(false);
+
+            return Ok(new
+            {
+                ok = true,
+                command = parsedCommand.ToString(),
+                targetPositionTicks = targetTicks,
+            });
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(ex.Message);
+        }
+    }
 }
 
 public sealed class LaunchTogetherRequest
@@ -162,4 +226,15 @@ public sealed class JoinGroupRequest
 public sealed class SessionActionRequest
 {
     public string SessionId { get; set; } = string.Empty;
+}
+
+public sealed class ControlGroupRequest
+{
+    public string GroupId { get; set; } = string.Empty;
+
+    public string Command { get; set; } = string.Empty;
+
+    public long? PositionTicks { get; set; }
+
+    public double? DeltaSeconds { get; set; }
 }

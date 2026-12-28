@@ -23,6 +23,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Jellyfin.Plugin.ViceBladeSync.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Web\quickSync.html" />
     <EmbeddedResource Include="Assets\preroll-card.png" Condition="Exists('Assets\preroll-card.png')" />
