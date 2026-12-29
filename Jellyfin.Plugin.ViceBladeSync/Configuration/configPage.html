@@ -119,6 +119,19 @@
                     <div class="fieldDescription">Maximum seconds to hold paused startup barrier while transcoding/buffering clients ready up (default 12s).</div>
                 </div>
 
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="EnableDeferredPlayWatch" type="checkbox" is="emby-checkbox" />
+                        <span>Watch deferred browser tabs for first play time index and re-send start</span>
+                    </label>
+                    <div class="fieldDescription">Catches unfocused tabs (e.g., Google Chrome Jellyfin Web tabs) that defer processing Play until focused, re-sending start at the updated live group timestamp for just that device.</div>
+                </div>
+
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="DeferredPlayWatchTimeoutMinutes" min="1" max="240" step="1" label="Deferred Play Focus-Watch Timeout (minutes)" />
+                    <div class="fieldDescription">Maximum minutes to watch an unfocused launched device for its first play time index notification (default 30m).</div>
+                </div>
+
                 <div class="inputContainer">
                     <input is="emby-input" type="number" id="CommandSuppressionSeconds" min="2" max="20" step="0.5" label="Echo Feedback Suppression Window (seconds)" />
                     <div class="fieldDescription">Duration to suppress stale in-flight playback reports after a plugin-issued command (default 5.0s).</div>
@@ -234,6 +247,8 @@
                     page.querySelector('#DriftThresholdSeconds').value = config.DriftThresholdSeconds || 4.0;
                     page.querySelector('#CorrectiveSeekCooldownSeconds').value = config.CorrectiveSeekCooldownSeconds || 15;
                     page.querySelector('#BarrierTimeoutSeconds').value = config.BarrierTimeoutSeconds || 12;
+                    page.querySelector('#EnableDeferredPlayWatch').checked = config.EnableDeferredPlayWatch !== false;
+                    page.querySelector('#DeferredPlayWatchTimeoutMinutes').value = config.DeferredPlayWatchTimeoutMinutes || 30;
                     page.querySelector('#CommandSuppressionSeconds').value = config.CommandSuppressionSeconds || 5.0;
                     page.querySelector('#AutoSyncSnoozeMinutes').value = config.AutoSyncSnoozeMinutes || 30;
 
@@ -285,6 +300,8 @@
                     config.DriftThresholdSeconds = parseFloat(page.querySelector('#DriftThresholdSeconds').value) || 4.0;
                     config.CorrectiveSeekCooldownSeconds = parseInt(page.querySelector('#CorrectiveSeekCooldownSeconds').value, 10) || 15;
                     config.BarrierTimeoutSeconds = parseInt(page.querySelector('#BarrierTimeoutSeconds').value, 10) || 12;
+                    config.EnableDeferredPlayWatch = page.querySelector('#EnableDeferredPlayWatch').checked;
+                    config.DeferredPlayWatchTimeoutMinutes = parseInt(page.querySelector('#DeferredPlayWatchTimeoutMinutes').value, 10) || 30;
                     config.CommandSuppressionSeconds = parseFloat(page.querySelector('#CommandSuppressionSeconds').value) || 5.0;
                     config.AutoSyncSnoozeMinutes = parseInt(page.querySelector('#AutoSyncSnoozeMinutes').value, 10) || 30;
 

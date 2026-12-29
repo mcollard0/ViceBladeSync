@@ -112,8 +112,7 @@ public sealed class SessionSyncOrchestrator : BackgroundService
             snap = snap with { NowPlayingItemId = e.Item.Id, NowPlayingItemName = e.Item.Name };
         }
 
-        _ = Task.Run(
-            () => _syncGroupManager.HandlePlaybackEventAsync(snap, isStartEvent: true, DateTimeOffset.UtcNow, CancellationToken.None));
+        RunGuarded("PlaybackStart", () => _syncGroupManager.HandlePlaybackEventAsync(snap, isStartEvent: true, DateTimeOffset.UtcNow, CancellationToken.None));
     }
 
     private void OnPlaybackProgress(object? sender, PlaybackProgressEventArgs e)
@@ -135,8 +134,7 @@ public sealed class SessionSyncOrchestrator : BackgroundService
             snap = snap with { NowPlayingItemId = e.Item.Id, NowPlayingItemName = e.Item.Name };
         }
 
-        _ = Task.Run(
-            () => _syncGroupManager.HandlePlaybackEventAsync(snap, isStartEvent: false, DateTimeOffset.UtcNow, CancellationToken.None));
+        RunGuarded("PlaybackProgress", () => _syncGroupManager.HandlePlaybackEventAsync(snap, isStartEvent: false, DateTimeOffset.UtcNow, CancellationToken.None));
     }
 
     private void OnPlaybackStopped(object? sender, PlaybackStopEventArgs e)
@@ -148,8 +146,7 @@ public sealed class SessionSyncOrchestrator : BackgroundService
         }
 
         var itemId = e.Item?.Id ?? e.Session?.NowPlayingItem?.Id;
-        _ = Task.Run(
-            () => _syncGroupManager.HandlePlaybackStoppedOrEndedAsync(sid, itemId, "stopped playback", DateTimeOffset.UtcNow, CancellationToken.None));
+        RunGuarded("PlaybackStopped", () => _syncGroupManager.HandlePlaybackStoppedOrEndedAsync(sid, itemId, "stopped playback", DateTimeOffset.UtcNow, CancellationToken.None));
     }
 
     private void OnSessionEnded(object? sender, SessionEventArgs e)
@@ -160,7 +157,21 @@ public sealed class SessionSyncOrchestrator : BackgroundService
             return;
         }
 
-        _ = Task.Run(
-            () => _syncGroupManager.HandlePlaybackStoppedOrEndedAsync(sid, null, "session ended", DateTimeOffset.UtcNow, CancellationToken.None));
+        RunGuarded("SessionEnded", () => _syncGroupManager.HandlePlaybackStoppedOrEndedAsync(sid, null, "session ended", DateTimeOffset.UtcNow, CancellationToken.None));
+    }
+
+    private void RunGuarded(string what, Func<Task> work)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await work().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "ViceBladeSync failed handling {Event}.", what);
+            }
+        });
     }
 }

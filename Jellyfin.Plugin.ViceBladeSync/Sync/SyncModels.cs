@@ -76,6 +76,52 @@ public sealed record CommandSuppressionWindow(
     DateTimeOffset ExpiresAtUtc);
 
 /// <summary>
+/// Watches a session that received an initial <see cref="SyncActionKind.PlayMedia"/> command
+/// (such as an unfocused browser tab that defers playback until given focus) for its first
+/// play time index notification, re-sending start at the updated group position for just that device.
+/// </summary>
+public sealed class PendingPlayWatch
+{
+    public required string SessionId { get; init; }
+
+    public required string GroupId { get; init; }
+
+    public required Guid ItemId { get; init; }
+
+    public required long InitialCommandedTicks { get; init; }
+
+    public required DateTimeOffset CreatedAtUtc { get; init; }
+
+    public required DateTimeOffset ExpiresAtUtc { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether at least one non-automated <c>PlaybackProgress</c>
+    /// time-index notification has arrived from the client prior to catch-up restart.
+    /// </summary>
+    public bool HasReceivedProgressReport { get; set; }
+
+    /// <summary>
+    /// Gets or sets how many targeted catch-up <c>PlayMedia</c> re-sends have been dispatched.
+    /// </summary>
+    public int RestartCount { get; set; }
+
+    public DateTimeOffset? RestartDispatchedAtUtc { get; set; }
+
+    public long? RestartTargetTicks { get; set; }
+
+    public DateTimeOffset? DisconnectedSinceUtc { get; set; }
+
+    /// <summary>
+    /// Returns <see langword="true"/> while waiting for a recently re-sent <c>PlayMedia</c> command
+    /// to tear down the stale stream and start the new stream, preventing false dropout detaches.
+    /// </summary>
+    public bool IsInRestartGraceWindow(DateTimeOffset nowUtc) =>
+        RestartCount > 0
+        && RestartDispatchedAtUtc.HasValue
+        && (nowUtc - RestartDispatchedAtUtc.Value) <= TimeSpan.FromSeconds(10);
+}
+
+/// <summary>
 /// Mutable per-participant synchronization state inside a <see cref="SyncGroup"/>.
 /// </summary>
 public sealed class ParticipantState
@@ -182,6 +228,12 @@ public sealed class SyncGroup
     /// Sessions invited via "Launch Together" that are still loading the pre-roll or main item.
     /// </summary>
     public HashSet<string> PendingLaunchSessionIds { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Per-session watches for devices sent an initial <see cref="SyncActionKind.PlayMedia"/> command
+    /// that may defer playback until focused (e.g. background Jellyfin Web browser tabs).
+    /// </summary>
+    public Dictionary<string, PendingPlayWatch> PlayWatches { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, ParticipantState> Participants { get; } = new(StringComparer.Ordinal);
 

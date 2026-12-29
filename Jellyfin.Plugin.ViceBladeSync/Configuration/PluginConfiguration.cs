@@ -86,6 +86,19 @@ public class PluginConfiguration : BasePluginConfiguration
     public int BarrierTimeoutSeconds { get; set; } = 12;
 
     /// <summary>
+    /// Gets or sets a value indicating whether sessions that defer processing an initial Play command
+    /// (such as unfocused browser tabs) are watched for their first play time index notification and
+    /// automatically re-sent start at the updated group timestamp for just that device.
+    /// </summary>
+    public bool EnableDeferredPlayWatch { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets how many minutes a deferred initial-play watch stays active waiting for an
+    /// unfocused device/tab to gain focus and emit its first play time index notification. Defaults to 30 minutes.
+    /// </summary>
+    public int DeferredPlayWatchTimeoutMinutes { get; set; } = 30;
+
+    /// <summary>
     /// Gets or sets the suppression window duration (in seconds) used to absorb stale in-flight
     /// progress ticks and keyframe snaps after plugin-issued commands. Defaults to 5.0 seconds.
     /// </summary>

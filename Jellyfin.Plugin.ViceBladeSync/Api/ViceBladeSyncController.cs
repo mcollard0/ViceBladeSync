@@ -35,6 +35,12 @@ public sealed class ViceBladeSyncController : ControllerBase
     [Produces(MediaTypeNames.Text.Html)]
     public ActionResult GetQuickSyncPortal()
     {
+        if (Response?.Headers is not null)
+        {
+            Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+            Response.Headers.Pragma = "no-cache";
+        }
+
         var asm = typeof(ViceBladeSyncController).Assembly;
         foreach (var name in asm.GetManifestResourceNames())
         {

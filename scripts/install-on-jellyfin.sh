@@ -17,6 +17,8 @@ fi
 
 echo "==> Installing plugin into ${PLUGIN_DIR} (atomic inode swap)..."
 sudo mkdir -p "${PLUGIN_DIR}"
+# Jellyfin writes into the plugins root (.jellyfin-plugin); a root-owned dir makes it crash on startup.
+sudo chown jellyfin:jellyfin "$(dirname "${PLUGIN_DIR}")"
 sudo cp -f "${DLL_PATH}" "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll.new"
 sudo chown jellyfin:jellyfin "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll.new"
 sudo chmod 644 "${PLUGIN_DIR}/Jellyfin.Plugin.ViceBladeSync.dll.new"

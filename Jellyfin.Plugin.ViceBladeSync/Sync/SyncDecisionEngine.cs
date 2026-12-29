@@ -27,6 +27,12 @@ public sealed class SyncDecisionEngine
     /// <summary>
     /// Backward position jump smaller than -1.5s is unambiguously an explicit backward user seek.
     /// </summary>
+    /// <summary>
+    /// How long after a plugin command a contradicting play/pause report is considered a stale in-flight packet (1.5s).
+    /// Beyond this it is a genuine user action and is cascaded to the whole room.
+    /// </summary>
+    public static readonly TimeSpan StalePlaystateGrace = TimeSpan.FromSeconds(1.5);
+
     public static readonly long ManualBackwardSeekThresholdTicks = TimeSpan.FromSeconds(1.5).Ticks;
 
     /// <summary>
@@ -123,8 +129,38 @@ public sealed class SyncDecisionEngine
             var barrierLimit = TimeSpan.FromSeconds(Math.Max(4, config.BarrierTimeoutSeconds));
             if ((nowUtc - group.BarrierStartedUtc) >= barrierLimit)
             {
+                // Demote any participant that still has an unresolved PlayWatch without ever becoming BarrierReady
+                // or reporting a real progress tick (e.g., background tab that fired a bare start event and froze),
+                // keeping its PlayWatch armed for when the user actually focuses the tab.
+                foreach (var kvp in group.PlayWatches)
+                {
+                    if (kvp.Value.RestartCount == 0
+                        && !kvp.Value.HasReceivedProgressReport
+                        && group.Participants.TryGetValue(kvp.Key, out var frozen)
+                        && !frozen.BarrierReady)
+                    {
+                        group.Participants.Remove(kvp.Key);
+                        if (string.Equals(group.LeaderSessionId, kvp.Key, StringComparison.Ordinal)
+                            && group.Participants.Count > 0)
+                        {
+                            group.LeaderSessionId = group.Participants.Keys.First();
+                        }
+                    }
+                }
+
+                if (group.Participants.Count == 0 && group.PlayWatches.Count > 0)
+                {
+                    // All invited devices are still unfocused/deferred: exit barrier hold without advancing
+                    // a phantom clock so the first focused device starts at BarrierTargetTicks and subsequent
+                    // focused devices catch up to its live position.
+                    group.PendingLaunchSessionIds.Clear();
+                    group.Phase = SyncGroupPhase.Synced;
+                    group.SetAnchor(group.BarrierTargetTicks, isPaused: true, nowUtc);
+                    return true;
+                }
+
                 ReleaseBarrier(group, config, nowUtc, actions, timedOut: true);
-                return group.Participants.Count > 0;
+                return group.Participants.Count > 0 || group.PlayWatches.Count > 0;
             }
 
             // Re-nudge any participant that hasn't paused yet if >= 2.0s elapsed since our initial command.
@@ -139,7 +175,9 @@ public sealed class SyncDecisionEngine
             TryReleaseBarrierIfReady(group, config, nowUtc, actions);
         }
 
-        return group.Participants.Count > 0 || group.PendingLaunchSessionIds.Count > 0;
+        return group.Participants.Count > 0
+            || group.PendingLaunchSessionIds.Count > 0
+            || group.PlayWatches.Count > 0;
     }
 
     /// <summary>
@@ -427,6 +465,11 @@ public sealed class SyncDecisionEngine
     {
         group.PendingLaunchSessionIds.Clear();
         group.Phase = SyncGroupPhase.Synced;
+        if (!group.Participants.ContainsKey(group.LeaderSessionId) && group.Participants.Count > 0)
+        {
+            group.LeaderSessionId = group.Participants.Keys.First();
+        }
+
         group.SetAnchor(group.BarrierTargetTicks, isPaused: false, nowUtc);
 
         var memberSummary = string.Join(", ", group.Participants.Values.Select(p => p.UserName).Distinct(StringComparer.OrdinalIgnoreCase));
@@ -434,6 +477,10 @@ public sealed class SyncDecisionEngine
         foreach (var p in group.Participants.Values)
         {
             var posDiff = Math.Abs(p.LastReportedPositionTicks - group.BarrierTargetTicks);
+            if (!timedOut || posDiff <= KeyframeSnapToleranceTicks)
+            {
+                group.PlayWatches.Remove(p.SessionId);
+            }
             var needsFinalSeek = timedOut && posDiff > TimeSpan.FromSeconds(5.0).Ticks;
             if (needsFinalSeek)
             {
@@ -506,12 +553,23 @@ public sealed class SyncDecisionEngine
                 var posMatches = !sup.TargetPositionTicks.HasValue
                     || Math.Abs(reportedTicks - sup.TargetPositionTicks.Value) <= sup.PositionToleranceTicks;
 
-                if (!pauseMatches || !posMatches)
+                // A play/pause state that contradicts our command is only "stale in-flight" for a short grace
+                // period. After that it is a genuine user action (the LAST initiator wins) and must cascade.
+                var staleGraceElapsed = !pauseMatches
+                    && (nowUtc - sup.CreatedAtUtc) > StalePlaystateGrace;
+
+                if (staleGraceElapsed)
+                {
+                    actor.Suppression = null;
+                }
+                else if (!pauseMatches || !posMatches)
                 {
                     // Stale pre-command packet or transient mid-seek position: ignore without echoing!
                     return;
                 }
 
+                if (!staleGraceElapsed)
+                {
                 // Client converged to our commanded state! Clear pause expectation so an immediate subsequent
                 // manual user pause/unpause is honored right away, while keeping keyframe position shield briefly.
                 actor.IsPaused = report.IsPaused;
@@ -522,6 +580,7 @@ public sealed class SyncDecisionEngine
                     ? sup with { ExpectedIsPaused = null, ExpiresAtUtc = remainingPosExpiry }
                     : null;
                 return;
+                }
             }
         }
 
@@ -686,7 +745,12 @@ public sealed class SyncDecisionEngine
         }
 
         // Avoid hammering a client whose decoder is actively frozen at posDelta == 0 right now unless drift exceeds 12s.
-        var activelyFrozen = wallDeltaTicks > TimeSpan.FromSeconds(1.0).Ticks && posDeltaTicks == 0;
+        // Only a *brief* freeze (heartbeat gap <= 8s) is treated as a transient buffer stall. Real clients heartbeat
+        // every ~10s, so an unchanged position across a longer gap means the client has been stuck for the whole
+        // interval and must be corrected (previously such laggards were left 10s+ behind with zero correction).
+        var activelyFrozen = wallDeltaTicks > TimeSpan.FromSeconds(1.0).Ticks
+            && wallDeltaTicks <= TimeSpan.FromSeconds(8.0).Ticks
+            && posDeltaTicks == 0;
         if (activelyFrozen && driftTicks < TimeSpan.FromSeconds(12).Ticks)
         {
             return;

@@ -76,6 +76,11 @@
             display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem;
         }
         .muted { color: var(--muted); font-size: 0.85rem; }
+        .field-label {
+            display: block; font-size: 0.8rem; font-weight: 600;
+            color: var(--muted); margin-bottom: 0.35rem; letter-spacing: 0.02em;
+        }
+        .field-label span { font-weight: 400; opacity: 0.9; }
         .toast-msg {
             position: fixed; bottom: 1.2rem; right: 1.2rem;
             background: #152238; border: 1px solid var(--cyan); color: var(--text);
@@ -124,7 +129,7 @@
         <div class="card">
             <h2>
                 <span>Connected Devices (Remote-Controllable)</span>
-                <span class="muted" style="font-weight:normal;font-size:0.82rem;">Check 2+ devices to Launch Together</span>
+                <span class="muted" style="font-weight:normal;font-size:0.82rem;">Idle &amp; matching-title devices auto-checked</span>
             </h2>
             <div id="sessionsContainer" class="muted">Loading sessions...</div>
             <div id="uncontrollableContainer" style="margin-top:0.85rem;display:none;"></div>
@@ -133,23 +138,30 @@
         <div class="card">
             <h2>Launch Together (Barrier Start)</h2>
             <p class="muted" style="margin-top:0;">Search any movie or episode (or pick one currently playing above) and launch synchronized playback across all checked devices.</p>
-            <div class="row" style="margin-bottom:0.75rem;">
-                <div style="flex:1;min-width:220px;">
-                    <input type="text" id="mediaSearchInput" placeholder="Search Movie or Episode title..." />
-                </div>
-                <button type="button" class="secondary" id="searchMediaBtn">Search</button>
-            </div>
             <div style="margin-bottom:0.8rem;">
+                <label class="field-label" for="mediaSearchInput">Search Library <span>(press Enter or Tab to submit, or pause 0.8s after 3+ characters)</span></label>
+                <div class="row">
+                    <div style="flex:1;min-width:220px;">
+                        <input type="text" id="mediaSearchInput" placeholder="Search Movie or Episode title..." />
+                    </div>
+                    <button type="button" class="secondary" id="searchMediaBtn">Search</button>
+                </div>
+            </div>
+            <div style="margin-bottom:0.85rem;">
+                <label class="field-label" for="mediaSelect">Selected Movie or Episode <span id="searchStatusHint"></span></label>
                 <select id="mediaSelect">
                     <option value="">-- Search or select a playing item --</option>
                 </select>
             </div>
-            <div class="row">
-                <div style="width:210px;">
-                    <input type="text" id="startTimeInput" value="0:00" placeholder="Start at (0:00 or 2:00:00)" title="Start timestamp as HH:MM:SS, MM:SS, or seconds (0:00 = beginning)" />
+            <div>
+                <label class="field-label" for="startTimeInput">Start Position <span>(playback timestamp from beginning in HH:MM:SS, MM:SS, or seconds — 0:00 = start)</span></label>
+                <div class="row">
+                    <div style="width:220px;">
+                        <input type="text" id="startTimeInput" value="0:00" placeholder="0:00, 1:15:00, or 90 (sec)" title="Start playback position from the beginning of the video in HH:MM:SS, MM:SS, or seconds (0:00 = beginning)" />
+                    </div>
+                    <button type="button" class="secondary" id="useLivePosBtn" style="display:none;">Use Live Time</button>
+                    <button type="button" id="launchTogetherBtn">Launch Synchronized Playback</button>
                 </div>
-                <button type="button" class="secondary" id="useLivePosBtn" style="display:none;">Use Live Time</button>
-                <button type="button" id="launchTogetherBtn">Launch Synchronized Playback</button>
             </div>
         </div>
     </div>
@@ -159,11 +171,19 @@
 
 <script>
 (function () {
+    const SEARCH_INACTIVITY_MS = 800;
+    const SEARCH_MIN_CHARS = 3;
     let accessToken = null;
     let currentUserId = null;
     let isReusedWebToken = false;
     let hasManualSearch = false;
+    let searchIdleTimer = null;
+    let activeSearchReqId = 0;
+    let lastCompletedSearchTerm = null;
+    let inFlightSearchTerm = null;
+    let latestControllableSessions = [];
     const selectedSessions = new Set();
+    const manualSessionOverrides = new Set();
     const roomSeekDrafts = new Map();
     const deviceId = 'vicebladesync-quicksync-' + (localStorage.getItem('vbs_did') || (function () {
         const id = Math.random().toString(36).slice(2);
@@ -280,6 +300,43 @@
         return base;
     }
 
+    function normGuid(id) {
+        return (id || '').toString().replace(/-/g, '').toLowerCase();
+    }
+
+    function shouldAutoCheckSession(s, desiredItemId) {
+        const playingId = normGuid(s.nowPlayingItemId);
+        if (!playingId && !s.nowPlayingItemName) {
+            // Device is at the main page (Idle / Browsing)
+            return true;
+        }
+        const targetId = normGuid(desiredItemId);
+        if (targetId && playingId && playingId === targetId) {
+            // Device is already playing the desired title
+            return true;
+        }
+        // Device is playing something else
+        return false;
+    }
+
+    function applyAutoDeviceSelection(desiredItemId) {
+        manualSessionOverrides.clear();
+        for (const s of latestControllableSessions) {
+            if (shouldAutoCheckSession(s, desiredItemId)) {
+                selectedSessions.add(s.sessionId);
+            } else {
+                selectedSessions.delete(s.sessionId);
+            }
+        }
+        const sEl = document.getElementById('sessionsContainer');
+        if (sEl) {
+            sEl.querySelectorAll('.vbs-sess-chk').forEach(chk => {
+                const sid = chk.getAttribute('data-sid');
+                chk.checked = selectedSessions.has(sid);
+            });
+        }
+    }
+
     async function refreshStatus() {
         try {
             const data = await apiFetch('/ViceBladeSync/Status');
@@ -294,6 +351,7 @@
             const groups = data.activeGroups || [];
             const sessions = data.controllableSessions || [];
             const uncontrollable = data.uncontrollablePlayingSessions || [];
+            latestControllableSessions = sessions;
 
             const deviceCounts = {};
             const countedSessionIds = new Set();
@@ -360,20 +418,27 @@
                     }).join('');
                     const toggleCmd = g.isPaused ? 'Resume' : 'Pause';
                     const toggleLabel = g.isPaused ? 'Resume Room' : 'Pause Room';
+                    const pendingWatches = g.pendingWatchSessionIds || [];
+                    const watchBadge = pendingWatches.length > 0
+                        ? `<span class="badge warn" style="margin-left:0.3rem;" title="Watching ${pendingWatches.length} deferred device(s) for first play time index (e.g. unfocused tab)">Watching ${pendingWatches.length} Tab${pendingWatches.length > 1 ? 's' : ''}</span>`
+                        : '';
                     return `
                         <div class="group-item" style="display:block;">
                             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.6rem;">
                                 <div>
                                     <strong style="font-size:1.02rem;">${esc(g.itemName || g.itemId)}</strong>
                                     <span class="badge violet" style="margin-left:0.5rem;">${esc(g.phase)}</span>
-                                    <span class="badge ${g.isPaused ? 'warn' : 'ok'}" style="margin-left:0.3rem;">${g.isPaused ? 'Paused' : 'Playing'} @ ${formatTicks(g.estimatedPositionTicks)}</span>
+                                    <span class="badge ${g.isPaused ? 'warn' : 'ok'}" style="margin-left:0.3rem;">${g.isPaused ? 'Paused' : 'Playing'} @ ${formatTicks(g.estimatedPositionTicks)}</span>${watchBadge}
                                 </div>
                                 <div class="row" style="gap:0.45rem;">
                                     <button type="button" class="secondary vbs-room-cmd-btn" data-gid="${esc(g.groupId)}" data-cmd="${toggleCmd}" style="padding:0.35rem 0.7rem;font-size:0.8rem;">${toggleLabel}</button>
                                     <button type="button" class="secondary vbs-room-cmd-btn" data-gid="${esc(g.groupId)}" data-cmd="ReSync" style="padding:0.35rem 0.7rem;font-size:0.8rem;" title="Pause, align all devices to exact frame, and release together">Re-Sync All</button>
-                                    <button type="button" class="secondary vbs-room-delta-btn" data-gid="${esc(g.groupId)}" data-delta="-30" style="padding:0.35rem 0.6rem;font-size:0.8rem;">-30s</button>
-                                    <button type="button" class="secondary vbs-room-delta-btn" data-gid="${esc(g.groupId)}" data-delta="30" style="padding:0.35rem 0.6rem;font-size:0.8rem;">+30s</button>
-                                    <input type="text" class="vbs-room-seek-input" data-gid="${esc(g.groupId)}" value="${esc(draftVal)}" placeholder="${formatTicks(g.estimatedPositionTicks)}" title="Jump all devices in room to HH:MM:SS or MM:SS (e.g. 2:00:00)" style="width:98px;padding:0.32rem 0.5rem;font-size:0.82rem;" />
+                                    <button type="button" class="secondary vbs-room-delta-btn" data-gid="${esc(g.groupId)}" data-delta="-30" style="padding:0.35rem 0.6rem;font-size:0.8rem;" title="Rewind room by 30 seconds">-30s</button>
+                                    <button type="button" class="secondary vbs-room-delta-btn" data-gid="${esc(g.groupId)}" data-delta="30" style="padding:0.35rem 0.6rem;font-size:0.8rem;" title="Advance room by 30 seconds">+30s</button>
+                                    <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.78rem;color:var(--muted);">
+                                        <span>Jump to (MM:SS / sec):</span>
+                                        <input type="text" class="vbs-room-seek-input" data-gid="${esc(g.groupId)}" value="${esc(draftVal)}" placeholder="${formatTicks(g.estimatedPositionTicks)}" title="Target playback timestamp in HH:MM:SS, MM:SS, or seconds (e.g. 2:00:00 or 90)" style="width:98px;padding:0.32rem 0.5rem;font-size:0.82rem;" />
+                                    </label>
                                     <button type="button" class="vbs-room-seek-btn" data-gid="${esc(g.groupId)}" style="padding:0.35rem 0.7rem;font-size:0.8rem;">Seek</button>
                                 </div>
                             </div>
@@ -474,29 +539,72 @@
                 });
             }
 
-            const sEl = document.getElementById('sessionsContainer');
             const playingByItemId = new Map();
+            for (const s of sessions) {
+                const label = formatDeviceLabel(s.deviceName, s.sessionId, deviceCounts);
+                if (s.nowPlayingItemId && s.nowPlayingItemName) {
+                    const entry = playingByItemId.get(s.nowPlayingItemId) || {
+                        id: s.nowPlayingItemId,
+                        title: s.nowPlayingItemName,
+                        devices: [],
+                        posSec: Math.floor((s.positionTicks || 0) / 10000000)
+                    };
+                    entry.devices.push(label);
+                    playingByItemId.set(s.nowPlayingItemId, entry);
+                }
+            }
+
+            const sel = document.getElementById('mediaSelect');
+            if (!hasManualSearch) {
+                const prevVal = sel.value;
+                sel.innerHTML = '<option value="">-- Search or select a playing item --</option>';
+                for (const pi of playingByItemId.values()) {
+                    const opt = document.createElement('option');
+                    opt.value = pi.id;
+                    const devDesc = pi.devices.length === 1 ? pi.devices[0] : `${pi.devices.length} devices`;
+                    opt.textContent = `[Now Playing on ${devDesc}] ${pi.title}`;
+                    opt.dataset.pos = pi.posSec;
+                    sel.appendChild(opt);
+                }
+                if (prevVal && playingByItemId.has(prevVal)) {
+                    sel.value = prevVal;
+                }
+            }
+
+            const activeDesiredItemId = sel.value;
+            const liveSids = new Set();
+            for (const s of sessions) {
+                liveSids.add(s.sessionId);
+                if (!manualSessionOverrides.has(s.sessionId)) {
+                    if (shouldAutoCheckSession(s, activeDesiredItemId)) {
+                        selectedSessions.add(s.sessionId);
+                    } else {
+                        selectedSessions.delete(s.sessionId);
+                    }
+                }
+            }
+            for (const sid of Array.from(selectedSessions)) {
+                if (!liveSids.has(sid)) selectedSessions.delete(sid);
+            }
+            for (const sid of Array.from(manualSessionOverrides)) {
+                if (!liveSids.has(sid)) manualSessionOverrides.delete(sid);
+            }
+
+            const sEl = document.getElementById('sessionsContainer');
             if (sessions.length === 0) {
                 sEl.innerHTML = '<div class="muted">No active remote-controllable Jellyfin client sessions detected yet. Open Jellyfin on your TV, phone, or browser!</div>';
             } else {
                 sEl.innerHTML = sessions.map(s => {
                     const label = formatDeviceLabel(s.deviceName, s.sessionId, deviceCounts);
-                    if (s.nowPlayingItemId && s.nowPlayingItemName) {
-                        const entry = playingByItemId.get(s.nowPlayingItemId) || {
-                            id: s.nowPlayingItemId,
-                            title: s.nowPlayingItemName,
-                            devices: [],
-                            posSec: Math.floor((s.positionTicks || 0) / 10000000)
-                        };
-                        entry.devices.push(label);
-                        playingByItemId.set(s.nowPlayingItemId, entry);
-                    }
                     const checked = selectedSessions.has(s.sessionId) ? 'checked' : '';
                     const playingDesc = s.nowPlayingItemName
                         ? `Playing: ${esc(s.nowPlayingItemName)} (${formatTicks(s.positionTicks)}${s.isPaused ? ', Paused' : ''})`
                         : 'Idle / Browsing';
                     const bridgeBadge = s.isBridgedSession
                         ? `<span class="badge violet" style="margin-left:0.4rem;" title="HTTP playback session bridged to active ${esc(s.transportClient || 'WebSocket')} transport">WS Bridged</span>`
+                        : '';
+                    const focusWatchBadge = s.watchingGroupId
+                        ? `<span class="badge warn" style="margin-left:0.4rem;" title="Watching for first play time index notification when tab/device gains focus — will auto-start at live room time">Awaiting Tab Focus</span>`
                         : '';
                     const snoozeHtml = s.isSnoozed
                         ? `<button type="button" class="secondary vbs-unsnooze-btn" data-sid="${esc(s.sessionId)}" style="padding:0.3rem 0.65rem;font-size:0.78rem;">Resume Auto-Sync</button>`
@@ -510,7 +618,7 @@
                             <label style="display:flex;align-items:center;gap:0.75rem;cursor:pointer;flex:1;">
                                 <input type="checkbox" class="vbs-sess-chk" data-sid="${esc(s.sessionId)}" ${checked} style="width:18px;height:18px;" />
                                 <div>
-                                    <div><strong>${esc(label)}</strong>${bridgeBadge} <span class="muted">(${esc(s.client)} • ${esc(s.userName)})</span></div>
+                                    <div><strong>${esc(label)}</strong>${bridgeBadge}${focusWatchBadge} <span class="muted">(${esc(s.client)} • ${esc(s.userName)})</span></div>
                                     <div class="muted">${playingDesc} ${s.isSnoozed ? '• [Auto-Sync Snoozed]' : ''}</div>
                                 </div>
                             </label>
@@ -522,6 +630,7 @@
                 sEl.querySelectorAll('.vbs-sess-chk').forEach(chk => {
                     chk.addEventListener('change', () => {
                         const sid = chk.getAttribute('data-sid');
+                        manualSessionOverrides.add(sid);
                         if (chk.checked) selectedSessions.add(sid);
                         else selectedSessions.delete(sid);
                     });
@@ -571,22 +680,6 @@
                     }).join('');
             }
 
-            const sel = document.getElementById('mediaSelect');
-            if (!hasManualSearch && playingByItemId.size > 0) {
-                const prevVal = sel.value;
-                sel.innerHTML = '<option value="">-- Search or select a playing item --</option>';
-                for (const pi of playingByItemId.values()) {
-                    const opt = document.createElement('option');
-                    opt.value = pi.id;
-                    const devDesc = pi.devices.length === 1 ? pi.devices[0] : `${pi.devices.length} devices`;
-                    opt.textContent = `[Now Playing on ${devDesc}] ${pi.title}`;
-                    opt.dataset.pos = pi.posSec;
-                    sel.appendChild(opt);
-                }
-                if (prevVal && playingByItemId.has(prevVal)) {
-                    sel.value = prevVal;
-                }
-            }
             updateLivePosButton();
         } catch (err) {
             if (err.message !== 'Unauthorized') console.warn(err);
@@ -615,33 +708,131 @@
         }
     });
 
-    document.getElementById('searchMediaBtn').addEventListener('click', async () => {
-        const term = document.getElementById('mediaSearchInput').value.trim();
+    const mediaSearchInputEl = document.getElementById('mediaSearchInput');
+    const searchMediaBtnEl = document.getElementById('searchMediaBtn');
+    const searchStatusHintEl = document.getElementById('searchStatusHint');
+
+    async function submitMediaSearch(opts = {}) {
+        const force = !!opts.force;
+        if (searchIdleTimer) {
+            clearTimeout(searchIdleTimer);
+            searchIdleTimer = null;
+        }
+        const term = mediaSearchInputEl.value.trim();
         if (!term) {
-            hasManualSearch = false;
-            refreshStatus();
+            activeSearchReqId++;
+            inFlightSearchTerm = null;
+            lastCompletedSearchTerm = '';
+            if (searchStatusHintEl) searchStatusHintEl.textContent = '';
+            if (hasManualSearch || force) {
+                hasManualSearch = false;
+                const sel = document.getElementById('mediaSelect');
+                sel.innerHTML = '<option value="">-- Search or select a playing item --</option>';
+                applyAutoDeviceSelection('');
+                updateLivePosButton();
+                refreshStatus();
+            }
+            searchMediaBtnEl.textContent = 'Search';
+            return;
+        }
+        if (term === inFlightSearchTerm || (!force && term === lastCompletedSearchTerm)) {
             return;
         }
         hasManualSearch = true;
+        inFlightSearchTerm = term;
+        const reqId = ++activeSearchReqId;
+        searchMediaBtnEl.textContent = 'Searching...';
+        if (searchStatusHintEl) searchStatusHintEl.textContent = '— Searching...';
         try {
             const q = encodeURIComponent(term);
             const data = await apiFetch(`/Items?SearchTerm=${q}&IncludeItemTypes=Movie,Episode&Recursive=true&Limit=15`);
+            if (reqId !== activeSearchReqId) return;
+            inFlightSearchTerm = null;
+            lastCompletedSearchTerm = term;
             const sel = document.getElementById('mediaSelect');
+            const prevVal = sel.value;
             sel.innerHTML = '';
             const items = (data && data.Items) || [];
             if (items.length === 0) {
                 sel.innerHTML = '<option value="">No matching Movies or Episodes found</option>';
+                if (searchStatusHintEl) searchStatusHintEl.textContent = '— No matches';
+                applyAutoDeviceSelection('');
+                updateLivePosButton();
                 return;
             }
+            let canRestorePrev = false;
+            let playingMatchId = null;
             for (const item of items) {
                 const opt = document.createElement('option');
                 opt.value = item.Id;
-                const label = item.SeriesName ? `${item.SeriesName} — ${item.Name}` : `${item.Name} (${item.ProductionYear || 'Video'})`;
-                opt.textContent = label;
+                const normItemId = normGuid(item.Id);
+                const playingSess = latestControllableSessions.find(s => normGuid(s.nowPlayingItemId) === normItemId);
+                const baseLabel = item.SeriesName ? `${item.SeriesName} — ${item.Name}` : `${item.Name} (${item.ProductionYear || 'Video'})`;
+                if (playingSess) {
+                    opt.textContent = `[Now Playing] ${baseLabel}`;
+                    opt.dataset.pos = String(Math.floor((playingSess.positionTicks || 0) / 10000000));
+                    if (!playingMatchId) playingMatchId = item.Id;
+                } else {
+                    opt.textContent = baseLabel;
+                }
                 sel.appendChild(opt);
+                if (item.Id === prevVal) canRestorePrev = true;
             }
+            if (canRestorePrev) {
+                sel.value = prevVal;
+            } else if (playingMatchId) {
+                sel.value = playingMatchId;
+            }
+            if (searchStatusHintEl) {
+                searchStatusHintEl.textContent = `— ${items.length} ${items.length === 1 ? 'match' : 'matches'}`;
+            }
+            applyAutoDeviceSelection(sel.value);
+            updateLivePosButton();
         } catch (err) {
+            if (reqId !== activeSearchReqId) return;
+            inFlightSearchTerm = null;
+            if (searchStatusHintEl) searchStatusHintEl.textContent = '— Search failed';
             showToast('Search failed: ' + err.message);
+        } finally {
+            if (reqId === activeSearchReqId) {
+                searchMediaBtnEl.textContent = 'Search';
+            }
+        }
+    }
+
+    searchMediaBtnEl.addEventListener('click', () => {
+        submitMediaSearch({ force: true });
+    });
+
+    mediaSearchInputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            submitMediaSearch({ force: true });
+        } else if (e.key === 'Tab') {
+            submitMediaSearch({ force: false });
+            if (!e.shiftKey) {
+                e.preventDefault();
+                document.getElementById('mediaSelect').focus();
+            }
+        }
+    });
+
+    mediaSearchInputEl.addEventListener('change', () => {
+        if (mediaSearchInputEl.value.trim()) {
+            submitMediaSearch({ force: false });
+        }
+    });
+
+    mediaSearchInputEl.addEventListener('input', () => {
+        if (searchIdleTimer) {
+            clearTimeout(searchIdleTimer);
+            searchIdleTimer = null;
+        }
+        const term = mediaSearchInputEl.value.trim();
+        if (term.length >= SEARCH_MIN_CHARS || (term.length === 0 && hasManualSearch)) {
+            searchIdleTimer = setTimeout(() => {
+                submitMediaSearch({ force: false });
+            }, SEARCH_INACTIVITY_MS);
         }
     });
 
@@ -660,6 +851,8 @@
     }
 
     document.getElementById('mediaSelect').addEventListener('change', () => {
+        const sel = document.getElementById('mediaSelect');
+        applyAutoDeviceSelection(sel.value);
         updateLivePosButton();
         const inp = document.getElementById('startTimeInput');
         const btn = document.getElementById('useLivePosBtn');

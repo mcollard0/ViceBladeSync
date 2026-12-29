@@ -121,6 +121,14 @@ public sealed class SyncGroupManager
             var existingGroup = _groupsById.Values.FirstOrDefault(g => g.ItemId == itemId);
             if (existingGroup is not null)
             {
+                // Never inject a pre-roll bumper or pause an already-Synced room when a watched deferred
+                // device (such as an unfocused browser tab) is waking up or performing a catch-up start!
+                if (existingGroup.PlayWatches.Values.Any(w => w.RestartCount > 0)
+                    || (existingGroup.Phase == SyncGroupPhase.Synced && existingGroup.PlayWatches.Count > 0))
+                {
+                    return false;
+                }
+
                 if (!config.AllowSameUserMultiDeviceSync
                     && existingGroup.Participants.Count > 0
                     && existingGroup.Participants.Values.All(p => p.UserId == userId))
@@ -277,9 +285,11 @@ public sealed class SyncGroupManager
         }
 
         var itemId = report.NowPlayingItemId.Value;
+        var isPreRollItem = IsPreRoll(itemId);
 
-        // Ignore the 4s pre-roll bumper item itself so it plays cleanly to completion before main barrier sync.
-        if (IsPreRoll(itemId))
+        // Ignore the 4s pre-roll bumper item itself so it plays cleanly to completion before main barrier sync,
+        // unless this session has an active deferred-play watch on a room that has already advanced past pre-roll.
+        if (isPreRollItem && !HasActivePlayWatch(report.SessionId))
         {
             return;
         }
@@ -310,6 +320,88 @@ public sealed class SyncGroupManager
         {
             PruneExpiredSnoozesLocked(nowUtc);
 
+            // Evaluate Deferred Initial-Play Watch first (catches unfocused browser tabs that deferred PlayNow until tab focus).
+            if (TryFindPlayWatchLocked(report.SessionId, out var watchedGroup, out var watch))
+            {
+                if (nowUtc >= watch.ExpiresAtUtc)
+                {
+                    watchedGroup.PlayWatches.Remove(report.SessionId);
+                }
+                else if (watch.RestartCount == 0
+                    && !isPreRollItem
+                    && watchedGroup.Participants.TryGetValue(report.SessionId, out var alreadyIn)
+                    && alreadyIn.BarrierReady)
+                {
+                    // Device is already a full participant: the watch must never absorb its transport events.
+                    watchedGroup.PlayWatches.Remove(report.SessionId);
+                }
+                else if (!isPreRollItem && itemId != watchedGroup.ItemId)
+                {
+                    // User manually started a completely different video on this device: cancel the watch cleanly.
+                    watchedGroup.PlayWatches.Remove(report.SessionId);
+                    watchedGroup.PendingLaunchSessionIds.Remove(report.SessionId);
+                }
+                else if (isPreRollItem)
+                {
+                    if (watchedGroup.Phase == SyncGroupPhase.Synced || watchedGroup.Participants.Count > 0)
+                    {
+                        // Other devices already finished the pre-roll or are playing the feature: skip stale pre-roll
+                        // and re-send start directly on the feature at the current group time for just this device!
+                        var elapsedSinceLast = watch.RestartDispatchedAtUtc.HasValue
+                            ? nowUtc - watch.RestartDispatchedAtUtc.Value
+                            : TimeSpan.MaxValue;
+                        if (watch.RestartCount == 0 || (elapsedSinceLast >= TimeSpan.FromSeconds(4.5) && watch.RestartCount < 3))
+                        {
+                            var catchUpTicks = watchedGroup.Phase == SyncGroupPhase.Synced
+                                ? watchedGroup.EstimateGroupPositionTicks(nowUtc)
+                                : watchedGroup.BarrierTargetTicks;
+                            if (watchedGroup.Phase == SyncGroupPhase.Synced && watchedGroup.Participants.Count == 0)
+                            {
+                                watchedGroup.LeaderSessionId = report.SessionId;
+                                watchedGroup.SetAnchor(catchUpTicks, isPaused: false, nowUtc);
+                            }
+
+                            DispatchTargetedCatchUpStartLocked(
+                                watchedGroup,
+                                watch,
+                                report,
+                                reportedTicks: 0L,
+                                updatedGroupTicks: catchUpTicks,
+                                config,
+                                nowUtc,
+                                actions);
+                        }
+                    }
+
+                    goto Dispatch;
+                }
+                else if (watchedGroup.Phase == SyncGroupPhase.Synced)
+                {
+                    if (EvaluateSyncedPlayWatchLocked(
+                        watchedGroup,
+                        watch,
+                        report,
+                        isStartEvent,
+                        config,
+                        nowUtc,
+                        actions))
+                    {
+                        PruneStaleGroupSessionMappingsLocked(watchedGroup);
+                        goto Dispatch;
+                    }
+                }
+                else if (!isStartEvent && report.PositionTicks.HasValue)
+                {
+                    //Group is still in BarrierAligning/PreRollWaiting and client sent a real time-index progress report.
+                    watch.HasReceivedProgressReport = true;
+                }
+            }
+
+            if (isPreRollItem)
+            {
+                return;
+            }
+
             if (_groupIdBySessionId.TryGetValue(report.SessionId, out var existingGroupId)
                 && _groupsById.TryGetValue(existingGroupId, out var currentGroup))
             {
@@ -331,6 +423,11 @@ public sealed class SyncGroupManager
                     participant.TransportClientName = report.TransportClientName;
                     participant.LostControlSinceUtc = null;
                     _engine.EvaluatePlaybackReport(currentGroup, participant, report, config, nowUtc, actions);
+                    if (participant.BarrierReady)
+                    {
+                        currentGroup.PlayWatches.Remove(report.SessionId);
+                    }
+
                     PruneStaleGroupSessionMappingsLocked(currentGroup);
                     goto Dispatch;
                 }
@@ -346,6 +443,11 @@ public sealed class SyncGroupManager
                 pendingLaunchGroup.Participants[report.SessionId] = participant;
                 _groupIdBySessionId[report.SessionId] = pendingLaunchGroup.GroupId;
                 _engine.EvaluatePlaybackReport(pendingLaunchGroup, participant, report, config, nowUtc, actions);
+                if (participant.BarrierReady)
+                {
+                    pendingLaunchGroup.PlayWatches.Remove(report.SessionId);
+                }
+
                 PruneStaleGroupSessionMappingsLocked(pendingLaunchGroup);
                 goto Dispatch;
             }
@@ -457,6 +559,16 @@ public sealed class SyncGroupManager
         }
 
     Dispatch:
+        _logger.LogDebug(
+            "ViceBladeSync report {SessionId} ({Device}) paused={Paused} pos={Pos} start={Start} -> {Count} action(s): {Actions}",
+            report.SessionId,
+            report.DeviceName,
+            report.IsPaused,
+            SyncDecisionEngine.FormatTimestamp(report.PositionTicks ?? 0L),
+            isStartEvent,
+            actions.Count,
+            string.Join(", ", actions.Where(a => a.Kind != SyncActionKind.Toast).Select(a => $"{a.Kind}->{a.TargetSessionId[..Math.Min(4, a.TargetSessionId.Length)]}")));
+
         if (actions.Count > 0)
         {
             await DispatchActionsAsync(actions, cancellationToken).ConfigureAwait(false);
@@ -485,6 +597,19 @@ public sealed class SyncGroupManager
 
         lock (_gate)
         {
+            if (TryFindPlayWatchLocked(sessionId, out var watchedGroup, out var watch))
+            {
+                if (string.Equals(reason, "session ended", StringComparison.Ordinal))
+                {
+                    watchedGroup.PlayWatches.Remove(sessionId);
+                }
+                else if (watch.IsInRestartGraceWindow(nowUtc))
+                {
+                    // Transient PlaybackStopped emitted while tearing down the stale stream to start our re-sent PlayMedia!
+                    return;
+                }
+            }
+
             if (!_groupIdBySessionId.TryGetValue(sessionId, out var groupId)
                 || !_groupsById.TryGetValue(groupId, out var group))
             {
@@ -509,14 +634,21 @@ public sealed class SyncGroupManager
     /// Launches synchronized playback of <paramref name="itemId"/> across <paramref name="sessionIds"/>
     /// with optional cinema pre-roll and Barrier Start at <paramref name="startPositionTicks"/>.
     /// </summary>
-    public async Task<string> LaunchTogetherAsync(
+    public Task<string> LaunchTogetherAsync(
         Guid itemId,
         IReadOnlyList<string> sessionIds,
         long startPositionTicks,
+        CancellationToken cancellationToken) =>
+        LaunchTogetherAtAsync(itemId, sessionIds, startPositionTicks, DateTimeOffset.UtcNow, cancellationToken);
+
+    internal async Task<string> LaunchTogetherAtAsync(
+        Guid itemId,
+        IReadOnlyList<string> sessionIds,
+        long startPositionTicks,
+        DateTimeOffset nowUtc,
         CancellationToken cancellationToken)
     {
         var config = Config;
-        var nowUtc = DateTimeOffset.UtcNow;
         var itemName = (_libraryManager is not null ? TryResolveLibraryItemName(itemId) : null) ?? itemId.ToString();
 
         Guid? prerollId = _preRollAssets is not null && config.EnablePreRollBumper
@@ -542,6 +674,7 @@ public sealed class SyncGroupManager
             foreach (var sid in validSessions)
             {
                 _snoozedUntilBySessionId.Remove(sid);
+                RemovePlayWatchesForSessionLocked(sid);
                 if (_groupIdBySessionId.TryGetValue(sid, out var oldGid) && _groupsById.TryGetValue(oldGid, out var oldGroup))
                 {
                     DetachParticipantLocked(oldGroup, sid, config, nowUtc, actions, "starting new Launch Together");
@@ -565,11 +698,25 @@ public sealed class SyncGroupManager
                 ? new[] { prerollId.Value, itemId }
                 : new[] { itemId };
             var initialPlayTicks = prerollId.HasValue ? 0L : Math.Max(0L, startPositionTicks);
+            var watchExpiry = nowUtc.AddMinutes(Math.Max(1, config.DeferredPlayWatchTimeoutMinutes));
 
             foreach (var sid in validSessions)
             {
                 group.PendingLaunchSessionIds.Add(sid);
                 _groupIdBySessionId[sid] = group.GroupId;
+                if (config.EnableDeferredPlayWatch)
+                {
+                    group.PlayWatches[sid] = new PendingPlayWatch
+                    {
+                        SessionId = sid,
+                        GroupId = group.GroupId,
+                        ItemId = itemId,
+                        InitialCommandedTicks = group.BarrierTargetTicks,
+                        CreatedAtUtc = nowUtc,
+                        ExpiresAtUtc = watchExpiry,
+                    };
+                }
+
                 actions.Add(new SyncAction(
                     SyncActionKind.PlayMedia,
                     sid,
@@ -585,10 +732,16 @@ public sealed class SyncGroupManager
     /// <summary>
     /// Pulls an idle or separate controllable session into an active <see cref="SyncGroup"/>.
     /// </summary>
-    public async Task JoinExistingGroupAsync(string groupId, string sessionId, CancellationToken cancellationToken)
+    public Task JoinExistingGroupAsync(string groupId, string sessionId, CancellationToken cancellationToken) =>
+        JoinExistingGroupAtAsync(groupId, sessionId, DateTimeOffset.UtcNow, cancellationToken);
+
+    internal async Task JoinExistingGroupAtAsync(
+        string groupId,
+        string sessionId,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
     {
         var config = Config;
-        var nowUtc = DateTimeOffset.UtcNow;
         var liveSessions = CaptureLiveSnapshots(nowUtc);
         var liveTarget = liveSessions.FirstOrDefault(s => string.Equals(s.SessionId, sessionId, StringComparison.Ordinal));
         var actions = new List<SyncAction>();
@@ -601,6 +754,7 @@ public sealed class SyncGroupManager
             }
 
             _snoozedUntilBySessionId.Remove(sessionId);
+            RemovePlayWatchesForSessionLocked(sessionId);
             if (_groupIdBySessionId.TryGetValue(sessionId, out var prevGid) && prevGid != groupId
                 && _groupsById.TryGetValue(prevGid, out var prevGroup))
             {
@@ -623,6 +777,19 @@ public sealed class SyncGroupManager
             else
             {
                 group.PendingLaunchSessionIds.Add(sessionId);
+                if (config.EnableDeferredPlayWatch)
+                {
+                    group.PlayWatches[sessionId] = new PendingPlayWatch
+                    {
+                        SessionId = sessionId,
+                        GroupId = group.GroupId,
+                        ItemId = group.ItemId,
+                        InitialCommandedTicks = targetTicks,
+                        CreatedAtUtc = nowUtc,
+                        ExpiresAtUtc = nowUtc.AddMinutes(Math.Max(1, config.DeferredPlayWatchTimeoutMinutes)),
+                    };
+                }
+
                 _engine.TransitionToBarrier(group, targetTicks, config, nowUtc, actions, announceToast: true);
 
                 actions.Add(new SyncAction(
@@ -648,6 +815,7 @@ public sealed class SyncGroupManager
         lock (_gate)
         {
             _snoozedUntilBySessionId[sessionId] = nowUtc.AddMinutes(Math.Max(1, config.AutoSyncSnoozeMinutes));
+            RemovePlayWatchesForSessionLocked(sessionId);
             if (_groupIdBySessionId.TryGetValue(sessionId, out var gid) && _groupsById.TryGetValue(gid, out var group))
             {
                 DetachParticipantLocked(group, sessionId, config, nowUtc, actions, "opted out to watch alone");
@@ -795,7 +963,10 @@ public sealed class SyncGroupManager
                         continue;
                     }
 
-                    if (live.NowPlayingItemId is null && (nowUtc - participant.LastReportUtc) > TimeSpan.FromSeconds(6))
+                    var inRestartGrace = group.PlayWatches.TryGetValue(participant.SessionId, out var pWatch)
+                        && pWatch.IsInRestartGraceWindow(nowUtc);
+
+                    if (!inRestartGrace && live.NowPlayingItemId is null && (nowUtc - participant.LastReportUtc) > TimeSpan.FromSeconds(6))
                     {
                         DetachParticipantLocked(group, participant.SessionId, config, nowUtc, actions, "stopped playback");
                     }
@@ -806,8 +977,37 @@ public sealed class SyncGroupManager
                     continue;
                 }
 
+                // Prune expired or disconnected deferred-play watches
+                foreach (var kvp in group.PlayWatches.ToList())
+                {
+                    var watch = kvp.Value;
+                    if (nowUtc >= watch.ExpiresAtUtc)
+                    {
+                        group.PlayWatches.Remove(kvp.Key);
+                        continue;
+                    }
+
+                    if (!liveById.TryGetValue(watch.SessionId, out var liveWatched) || !liveWatched.SupportsMediaControl)
+                    {
+                        watch.DisconnectedSinceUtc ??= nowUtc;
+                        if ((nowUtc - watch.DisconnectedSinceUtc.Value) >= LostRemoteControlGracePeriod)
+                        {
+                            group.PlayWatches.Remove(kvp.Key);
+                        }
+                    }
+                    else
+                    {
+                        watch.DisconnectedSinceUtc = null;
+                    }
+                }
+
                 var keepAlive = _engine.EvaluateWatchdogTick(group, config, nowUtc, actions);
-                if (!keepAlive)
+                var onlySoloSurvivorWithoutWatches = group.Participants.Count == 1
+                    && group.PendingLaunchSessionIds.Count == 0
+                    && group.PlayWatches.Count == 0
+                    && group.Phase == SyncGroupPhase.Synced;
+
+                if (!keepAlive || onlySoloSurvivorWithoutWatches)
                 {
                     DissolveGroupLocked(group);
                 }
@@ -848,6 +1048,9 @@ public sealed class SyncGroupManager
                     isPaused = g.GroupIsPaused,
                     estimatedPositionTicks = groupEstTicks,
                     leaderSessionId = g.LeaderSessionId,
+                    pendingWatchSessionIds = g.PlayWatches.Keys
+                        .Where(sid => !g.Participants.ContainsKey(sid))
+                        .ToList(),
                     participants = g.Participants.Values.Select(p =>
                     {
                         var pEstTicks = p.EstimatePositionTicks(nowUtc);
@@ -888,6 +1091,9 @@ public sealed class SyncGroupManager
                     isPaused = s.IsPaused,
                     isSnoozed = IsSessionSnoozedLocked(s.SessionId, nowUtc),
                     activeGroupId = _groupIdBySessionId.TryGetValue(s.SessionId, out var gid) ? gid : null,
+                    watchingGroupId = (!_groupIdBySessionId.ContainsKey(s.SessionId) && TryFindPlayWatchLocked(s.SessionId, out var wg, out _))
+                        ? wg.GroupId
+                        : null,
                 }).ToList();
 
             var uncontrollablePlayingDto = liveSessions
@@ -978,20 +1184,9 @@ public sealed class SyncGroupManager
             return 0L;
         }
 
-        var baseTicks = Math.Max(0L, snapshot.PositionTicks ?? 0L);
-        if (snapshot.IsPaused)
-        {
-            return baseTicks;
-        }
-
-        var elapsed = nowUtc - snapshot.LastPlaybackCheckInUtc;
-        if (elapsed <= TimeSpan.Zero)
-        {
-            return baseTicks;
-        }
-
-        var capped = Math.Min(elapsed.Ticks, TimeSpan.FromSeconds(15).Ticks);
-        return baseTicks + capped;
+        // Jellyfin's SessionInfo already advances PlayState.PositionTicks by 1s every second between real
+        // client reports (StartAutomaticProgress), so adding wall-clock elapsed again double-counts (up to +15s).
+        return Math.Max(0L, snapshot.PositionTicks ?? 0L);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1162,11 +1357,12 @@ public sealed class SyncGroupManager
         string reason)
     {
         group.PendingLaunchSessionIds.Remove(sessionId);
+        group.PlayWatches.Remove(sessionId);
         _groupIdBySessionId.Remove(sessionId);
 
         if (!group.Participants.Remove(sessionId, out var removed))
         {
-            if (group.Participants.Count == 0 && group.PendingLaunchSessionIds.Count == 0)
+            if (group.Participants.Count == 0 && group.PendingLaunchSessionIds.Count == 0 && group.PlayWatches.Count == 0)
             {
                 DissolveGroupLocked(group);
             }
@@ -1203,8 +1399,12 @@ public sealed class SyncGroupManager
             }
         }
 
-        // If <= 1 participant remains (and no pending launches), release any barrier hold and dissolve the group
-        if (group.Participants.Count <= 1 && group.PendingLaunchSessionIds.Count == 0)
+        // If 0 participants remain (and no pending barrier launches), dissolve even if an unfocused tab watch remained.
+        if (group.Participants.Count == 0 && group.PendingLaunchSessionIds.Count == 0)
+        {
+            DissolveGroupLocked(group);
+        }
+        else if (group.Participants.Count == 1 && group.PendingLaunchSessionIds.Count == 0 && group.PlayWatches.Count == 0)
         {
             if (group.Phase != SyncGroupPhase.Synced)
             {
@@ -1217,6 +1417,21 @@ public sealed class SyncGroupManager
             }
 
             DissolveGroupLocked(group);
+        }
+        else if (group.Participants.Count == 1 && group.PendingLaunchSessionIds.Count == 0 && group.PlayWatches.Count > 0)
+        {
+            // Keep the room alive for the remaining viewer while awaiting focus on watched deferred tab(s).
+            if (group.Phase != SyncGroupPhase.Synced)
+            {
+                group.Phase = SyncGroupPhase.Synced;
+                group.SetAnchor(group.BarrierTargetTicks, isPaused: false, nowUtc);
+                foreach (var survivor in group.Participants.Values)
+                {
+                    survivor.IsPaused = false;
+                    survivor.Suppression = SyncDecisionEngine.CreateSuppression(false, null, config, nowUtc);
+                    actions.Add(new SyncAction(SyncActionKind.Unpause, survivor.SessionId));
+                }
+            }
         }
         else if (group.Phase == SyncGroupPhase.BarrierAligning)
         {
@@ -1237,7 +1452,289 @@ public sealed class SyncGroupManager
             _groupIdBySessionId.Remove(sid);
         }
 
+        group.PlayWatches.Clear();
         _groupsById.Remove(group.GroupId);
+    }
+
+    private bool HasActivePlayWatch(string sessionId)
+    {
+        lock (_gate)
+        {
+            return TryFindPlayWatchLocked(sessionId, out _, out _);
+        }
+    }
+
+    private bool TryFindPlayWatchLocked(
+        string sessionId,
+        out SyncGroup watchedGroup,
+        out PendingPlayWatch watch)
+    {
+        foreach (var group in _groupsById.Values)
+        {
+            if (group.PlayWatches.TryGetValue(sessionId, out var found))
+            {
+                watchedGroup = group;
+                watch = found;
+                return true;
+            }
+        }
+
+        watchedGroup = null!;
+        watch = null!;
+        return false;
+    }
+
+    private void RemovePlayWatchesForSessionLocked(string sessionId)
+    {
+        foreach (var group in _groupsById.Values)
+        {
+            group.PlayWatches.Remove(sessionId);
+        }
+    }
+
+    /// <summary>
+    /// Evaluates a playback notification for a session watched by <see cref="PendingPlayWatch"/> once
+    /// <paramref name="group"/> is in <see cref="SyncGroupPhase.Synced"/>. Returns <see langword="true"/>
+    /// if the watch handled/absorbed the event, or <see langword="false"/> to continue normal evaluation.
+    /// </summary>
+    private bool EvaluateSyncedPlayWatchLocked(
+        SyncGroup group,
+        PendingPlayWatch watch,
+        SessionSnapshot report,
+        bool isStartEvent,
+        PluginConfiguration config,
+        DateTimeOffset nowUtc,
+        List<SyncAction> actions)
+    {
+        if (!report.PositionTicks.HasValue)
+        {
+            // Wait until the client sends its first notification carrying an actual play time index.
+            return true;
+        }
+
+        if (!isStartEvent)
+        {
+            watch.HasReceivedProgressReport = true;
+        }
+
+        var reportedTicks = Math.Max(0L, report.PositionTicks.Value);
+
+        if (watch.RestartCount == 0)
+        {
+            // Subcase 1: All invited tabs were unfocused, and this is the VERY FIRST device to gain focus.
+            if (group.Participants.Count == 0)
+            {
+                var anchorTicks = group.BarrierTargetTicks;
+                group.PendingLaunchSessionIds.Remove(report.SessionId);
+                group.LeaderSessionId = report.SessionId;
+
+                if (Math.Abs(reportedTicks - anchorTicks) <= SyncDecisionEngine.KeyframeSnapToleranceTicks)
+                {
+                    group.PlayWatches.Remove(report.SessionId);
+                    var firstParticipant = CreateParticipant(report, reportedTicks, nowUtc);
+                    firstParticipant.BarrierReady = true;
+                    group.Participants[report.SessionId] = firstParticipant;
+                    _groupIdBySessionId[report.SessionId] = group.GroupId;
+                    group.SetAnchor(reportedTicks, isPaused: report.IsPaused, nowUtc);
+                    return true;
+                }
+
+                group.SetAnchor(anchorTicks, isPaused: false, nowUtc);
+                DispatchTargetedCatchUpStartLocked(
+                    group,
+                    watch,
+                    report,
+                    reportedTicks,
+                    anchorTicks,
+                    config,
+                    nowUtc,
+                    actions);
+                return true;
+            }
+
+            // Subcase 2: Other client(s) are already in the group at the updated live timestamp!
+            var updatedGroupTicks = group.EstimateGroupPositionTicks(nowUtc);
+            var driftTicks = Math.Abs(reportedTicks - updatedGroupTicks);
+
+            if (driftTicks <= SyncDecisionEngine.InitialBarrierAlignmentToleranceTicks
+                && report.IsPaused == group.GroupIsPaused)
+            {
+                // Client is already aligned with the live group clock and playstate; satisfy watch directly.
+                group.PendingLaunchSessionIds.Remove(report.SessionId);
+                group.PlayWatches.Remove(report.SessionId);
+                if (!group.Participants.TryGetValue(report.SessionId, out var alignedParticipant))
+                {
+                    alignedParticipant = CreateParticipant(report, reportedTicks, nowUtc);
+                    group.Participants[report.SessionId] = alignedParticipant;
+                }
+
+                alignedParticipant.BarrierReady = true;
+                alignedParticipant.LastReportedPositionTicks = reportedTicks;
+                alignedParticipant.LastReportUtc = nowUtc;
+                alignedParticipant.LastSessionCheckInUtc = report.LastPlaybackCheckInUtc;
+                alignedParticipant.IsPaused = report.IsPaused;
+                _groupIdBySessionId[report.SessionId] = group.GroupId;
+                return true;
+            }
+
+            DispatchTargetedCatchUpStartLocked(
+                group,
+                watch,
+                report,
+                reportedTicks,
+                updatedGroupTicks,
+                config,
+                nowUtc,
+                actions);
+            return true;
+        }
+
+        // Subcase 3: A targeted catch-up PlayMedia was already dispatched; wait for convergence to updatedGroupTicks.
+        var liveGroupTicks = group.EstimateGroupPositionTicks(nowUtc);
+        var elapsedSinceRestart = nowUtc - (watch.RestartDispatchedAtUtc ?? nowUtc);
+        var diffFromLiveGroup = Math.Abs(reportedTicks - liveGroupTicks);
+        var diffFromCommanded = watch.RestartTargetTicks.HasValue
+            ? Math.Abs(reportedTicks - watch.RestartTargetTicks.Value)
+            : diffFromLiveGroup;
+
+        var converged = diffFromLiveGroup <= SyncDecisionEngine.KeyframeSnapToleranceTicks
+            || (elapsedSinceRestart <= TimeSpan.FromSeconds(5.0)
+                && diffFromCommanded <= SyncDecisionEngine.KeyframeSnapToleranceTicks);
+
+        if (converged)
+        {
+            group.PlayWatches.Remove(report.SessionId);
+            if (!group.Participants.TryGetValue(report.SessionId, out var participant))
+            {
+                participant = CreateParticipant(report, reportedTicks, nowUtc);
+                group.Participants[report.SessionId] = participant;
+            }
+
+            participant.ClientName = report.ClientName;
+            participant.DeviceName = report.DeviceName;
+            participant.IsBridgedSession = report.IsBridgedSession;
+            participant.TransportClientName = report.TransportClientName;
+            participant.LostControlSinceUtc = null;
+            participant.BarrierReady = true;
+            participant.LastReportedPositionTicks = reportedTicks;
+            participant.LastReportUtc = nowUtc;
+            participant.LastSessionCheckInUtc = report.LastPlaybackCheckInUtc;
+            participant.IsPaused = group.GroupIsPaused;
+            participant.Suppression = SyncDecisionEngine.CreateSuppression(
+                expectedPaused: group.GroupIsPaused,
+                targetTicks: reportedTicks,
+                config,
+                nowUtc);
+            _groupIdBySessionId[report.SessionId] = group.GroupId;
+
+            if (group.GroupIsPaused && !report.IsPaused)
+            {
+                actions.Add(new SyncAction(SyncActionKind.Pause, report.SessionId));
+            }
+
+            return true;
+        }
+
+        if (elapsedSinceRestart < TimeSpan.FromSeconds(4.5))
+        {
+            // Absorb transient pre-restart or mid-load reports so stale timestamps never rewind peers!
+            return true;
+        }
+
+        if (watch.RestartCount < 3)
+        {
+            DispatchTargetedCatchUpStartLocked(
+                group,
+                watch,
+                report,
+                reportedTicks,
+                liveGroupTicks,
+                config,
+                nowUtc,
+                actions);
+            return true;
+        }
+
+        // Max restart attempts exhausted: clear watch and let normal steady-state drift seek handle it.
+        group.PlayWatches.Remove(report.SessionId);
+        return false;
+    }
+
+    private void DispatchTargetedCatchUpStartLocked(
+        SyncGroup group,
+        PendingPlayWatch watch,
+        SessionSnapshot report,
+        long reportedTicks,
+        long updatedGroupTicks,
+        PluginConfiguration config,
+        DateTimeOffset nowUtc,
+        List<SyncAction> actions)
+    {
+        group.PendingLaunchSessionIds.Remove(report.SessionId);
+        watch.RestartCount++;
+        watch.RestartDispatchedAtUtc = nowUtc;
+        watch.RestartTargetTicks = updatedGroupTicks;
+
+        if (!group.Participants.TryGetValue(report.SessionId, out var participant))
+        {
+            participant = CreateParticipant(report, updatedGroupTicks, nowUtc);
+            group.Participants[report.SessionId] = participant;
+        }
+
+        participant.ClientName = report.ClientName;
+        participant.DeviceName = report.DeviceName;
+        participant.IsBridgedSession = report.IsBridgedSession;
+        participant.TransportClientName = report.TransportClientName;
+        participant.LostControlSinceUtc = null;
+        participant.BarrierReady = true;
+        participant.IsPaused = group.GroupIsPaused;
+        participant.LastReportedPositionTicks = updatedGroupTicks;
+        participant.LastReportUtc = nowUtc;
+        participant.LastSessionCheckInUtc = report.LastPlaybackCheckInUtc;
+        participant.Suppression = SyncDecisionEngine.CreateSuppression(
+            expectedPaused: group.GroupIsPaused,
+            targetTicks: updatedGroupTicks,
+            config,
+            nowUtc);
+        _groupIdBySessionId[report.SessionId] = group.GroupId;
+
+        _logger.LogInformation(
+            "ViceBladeSync deferred-play watch caught play time index {ReportedPos} from {SessionId} ({User} @ {Device} [{Tag}]); re-sending start at updated group position {UpdatedPos} (attempt {Attempt}) for group {GroupId} ('{Item}')",
+            SyncDecisionEngine.FormatTimestamp(reportedTicks),
+            report.SessionId,
+            report.UserName,
+            report.DeviceName,
+            participant.ShortSessionTag,
+            SyncDecisionEngine.FormatTimestamp(updatedGroupTicks),
+            watch.RestartCount,
+            group.GroupId,
+            group.ItemName);
+
+        actions.Add(new SyncAction(
+            SyncActionKind.PlayMedia,
+            report.SessionId,
+            PlayItemIds: new[] { group.ItemId },
+            PositionTicks: updatedGroupTicks,
+            DelayMs: 250));
+
+        if (group.GroupIsPaused)
+        {
+            actions.Add(new SyncAction(
+                SyncActionKind.Pause,
+                report.SessionId,
+                DelayMs: 900));
+        }
+
+        if (config.EnableToastNotifications)
+        {
+            actions.Add(new SyncAction(
+                SyncActionKind.Toast,
+                report.SessionId,
+                ToastHeader: "ViceBladeSync Active",
+                ToastText: $"Synced to room @ {SyncDecisionEngine.FormatTimestamp(updatedGroupTicks)}",
+                ToastTimeoutMs: 5000,
+                DelayMs: 900));
+        }
     }
 
     private void PruneStaleGroupSessionMappingsLocked(SyncGroup group)
@@ -1283,7 +1780,7 @@ public sealed class SyncGroupManager
     {
         foreach (var action in actions)
         {
-            if (action.DelayMs > 0)
+            if (action.DelayMs > 0 && _testActionExecutor is null)
             {
                 var delayed = action with { DelayMs = 0 };
                 _ = Task.Run(
