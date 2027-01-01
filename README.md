@@ -2,6 +2,9 @@
 
 **ViceBladeSync** is a C# server plugin for **Jellyfin 12.4+** (`.NET 10.0`) that synchronizes media playback across heterogeneous clients—including clients that lack native SyncPlay UI such as **Jellyfin for Android TV (Onn 4K Pro)** alongside **Jellyfin Web / Desktop**, **Android Mobile**, and **iOS Jellyfin Mobile**—by acting as an authoritative server-side `ISessionManager` remote-control orchestrator.
 
+![ViceBladeSync Cinema Pre-Roll Bumper](Jellyfin.Plugin.ViceBladeSync/Assets/preroll-card.png)
+*1080p H.264/AAC cinema pre-roll bumper shown when synchronized playback begins.*
+
 ## Key Capabilities
 
 - **Zero-UI Auto-Sync (Within 1 Minute):** Optional checkbox (enabled by default) automatically detects when two or more controllable sessions start playing the same media item within 60 seconds of playback position and seamlessly aligns them.
